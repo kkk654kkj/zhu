@@ -80,7 +80,9 @@
       var AC = window.AudioContext || window.webkitAudioContext
       audioCtx = new AC()
       var src = audioCtx.createMediaStreamSource(stream)
-      processor = audioCtx.createScriptProcessor(4096, 1, 1)
+      // v2.8.78：块从 4096 降到 2048（@48k ≈ 43ms）——唤醒与端点判定的时间颗粒度减半，
+      // 主观延迟少一截；IPC 次数翻倍但每块很小，实测无压力
+      processor = audioCtx.createScriptProcessor(2048, 1, 1)
       processor.onaudioprocess = function (e) {
         var pcm = downsample(e.inputBuffer.getChannelData(0), audioCtx.sampleRate)
         if (pcm.length) api.voiceFeed(pcm, 16000)

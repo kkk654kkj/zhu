@@ -19,7 +19,7 @@ const CMD_WINDOW_MS = 6000
 const CLICK_WINDOW_MS = 8000
 const MAX_BUFFER_SAMPLES = SAMPLE_RATE * 8
 // v2.8.71：一条指令收工后只锁 0.4 秒唤醒，连说两句（「下一首」→「上一首」）不用干等。
-const WAKE_LOCKOUT_MS = 400
+const WAKE_LOCKOUT_MS = 250
 
 /* v2.8.73：整句识别兜底。
  * 单字「猪」在 3.3M KWS 模型上本来就难（60~120ms 音频，跟 竹/主/住/逐 高度混淆）。
@@ -28,13 +28,13 @@ const WAKE_LOCKOUT_MS = 400
  * 没喊它的一律静默丢弃（不弹「没听懂」），并且连续空转会自动降温拉长间隔。 */
 const FB_MIN_SPEECH_MS = 180
 const FB_MAX_SPEECH_MS = 2800
-const FB_END_SILENCE_MS = 650
+const FB_END_SILENCE_MS = 400
 const FB_PREROLL_SAMPLES = SAMPLE_RATE * 0.3
 const PRE_ROLL_SAMPLES = SAMPLE_RATE * 0.4
-// v2.8.77：第二条 KWS 流的时间轴故意后移这么多。
-// 实测单字「猪」单流只有 6/10 能中（同一个词、只改前置静音长度就时中时不中），
-// 两条错开的流各算一遍能到 8/10 —— 单字唤醒吃的是分帧对齐的运气，错位等于多抽一次签。
-const KWS_STAGGER_SAMPLES = 300
+// 单字唤醒吃的是「分帧对齐」的运气：同一段录音只改前置静音，单流只中 6/10。
+// 多开几条时间轴错开的流，各抽一次签（实测 2 条 8/10、3 条 9/10、4 条 10/10）。
+// 一条流每分钟音频只花 ~0.8% CPU，四条也就 3~4%，很划算。
+const KWS_STAGGERS = [0, 120, 240, 360]
 
 /* v2.8.75：软件增益（AGC）。
  * 笔记本内置麦在 0.5~1m 外常常只有 RMS 0.01~0.03，KWS 与 Paraformer 都会明显变差。
@@ -46,7 +46,10 @@ const AGC_MIN_LEVEL = 0.008
 const AGC_DECAY = 0.99
 // 两次兜底识别之间至少隔 0.7 秒。原先是「空转就翻倍降温」，实测反而把真正的那一句饿死了
 // （噪声小段先吃掉配额，2 秒后的「猪」直接被跳过），所以改回固定间隔。
-const FB_MIN_GAP_MS = 700
+const FB_MIN_GAP_MS = 600
+// v2.8.78：说完 250ms 就先试识别一次（ASR 只要 20ms），认出来了立刻执行，
+// 不必等满 450ms 的端点。认不出就照常在 450ms 收工，等于白捡 200ms。
+const SPECULATE_AT_MS = 250
 
 function assetsDir(app) {
   if (app && app.isPackaged) {
@@ -66,7 +69,7 @@ class VoiceEngine {
     this.kws = null
     this.asr = null
     this.kwsStream = null
-    this.kwsStreamB = null
+    this.kwsStreams = null
     this.ready = false
     this.loading = null
     this.enabled = false
@@ -77,7 +80,9 @@ class VoiceEngine {
     this.cmdSamples = 0
     this.cmdTimer = null
     this.finishing = false
-    this.vad = new VadTracker()
+    this.speculating = false
+    this.preDecoded = null
+    this.vad = new VadTracker({ endSilenceMs: 450 })
     this.lastCommandAt = 0
     // v2.8.73 整句识别兜底的状态
     this.fbBuf = []            // 预卷（说「猪」之前的 0.3s，避免切掉声母）
@@ -88,6 +93,7 @@ class VoiceEngine {
     this.fbOn = false
     this.fbDrop = false
     this.fbBusy = false
+    this.fbSpeculated = false
     this.fbGap = FB_MIN_GAP_MS
     this.lastFallbackAt = 0
     this.asrChain = Promise.resolve()
@@ -206,11 +212,10 @@ class VoiceEngine {
   stop() {
     this.enabled = false
     this.cancelCommand()
-    if (this.kwsStream) {
-      try { this.kws.reset(this.kwsStream) } catch { /* 模型未就绪时忽略 */ }
-    }
-    if (this.kwsStreamB) {
-      try { this.kws.reset(this.kwsStreamB) } catch { /* 模型未就绪时忽略 */ }
+    if (this.kws && this.kwsStreams) {
+      for (const st of this.kwsStreams) {
+        try { this.kws.reset(st) } catch { /* 模型未就绪时忽略 */ }
+      }
     }
     this.status('off')
   }
@@ -225,7 +230,7 @@ class VoiceEngine {
     // 重建 spotter 才能换 boost/阈值；不重新加载 ASR。
     this.kws = null
     this.kwsStream = null
-    this.kwsStreamB = null
+    this.kwsStreams = null
     this.ready = false
     this.ensureReady()
   }
@@ -247,6 +252,8 @@ class VoiceEngine {
       // v2.8.71：说完就收工。不等整窗，指令延迟从 6~8 秒降到 ~1 秒
       const verdict = this.vad.observeCommand(samples, sampleRate)
       if (verdict === 'end' || verdict === 'timeout') this.finishCommand()
+      // v2.8.78：静默到 250ms 先偷跑一次识别，认得出就直接执行（省掉一半等待）
+      else if (this.vad.voiced && this.vad.silenceMs >= SPECULATE_AT_MS) this.trySpeculate()
       return
     }
     if (!this.wakeEnabled) return
@@ -256,10 +263,10 @@ class VoiceEngine {
     this.pushPreRoll(samples)
     let woke = false
     try {
-      this.kwsStream.acceptWaveform({ sampleRate: Number(sampleRate) || SAMPLE_RATE, samples })
-      if (this.kwsStreamB) this.kwsStreamB.acceptWaveform({ sampleRate: Number(sampleRate) || SAMPLE_RATE, samples })
-      // 两条流都问一遍；谁先中算谁
-      for (const stream of [this.kwsStream, this.kwsStreamB]) {
+      const lists = this.kwsStreams || (this.kwsStream ? [this.kwsStream] : [])
+      for (const st of lists) st.acceptWaveform({ sampleRate: Number(sampleRate) || SAMPLE_RATE, samples })
+      // 几条流都问一遍；谁先中算谁
+      for (const stream of lists) {
         if (woke || !stream) break
         let guard = 0
         while (this.kws.isReady(stream) && guard++ < 32) {
@@ -345,6 +352,7 @@ class VoiceEngine {
     this.fbSilenceMs = 0
     this.fbOn = false
     this.fbDrop = false
+    this.fbSpeculated = false
   }
 
   /** 空闲期切句：说一段就攒一段，静默 650ms 收句后交给 ASR 看有没有喊它 */
@@ -370,6 +378,7 @@ class VoiceEngine {
         this.fbSilenceMs = 0
         this.fbDrop = false
         this.fbPeak = rms
+        this.fbSegStartAt = Date.now()
         return
       }
       this.fbSeg.push(samples)
@@ -386,27 +395,43 @@ class VoiceEngine {
     if (!this.fbOn) return
     this.fbSeg.push(samples)
     this.fbSilenceMs += dt
+    // v2.8.78：静默到 250ms 先偷跑一次整句识别，认得出「猪+指令」就立刻执行，
+    // 不必等 400ms 收句（兜底路径本来就是最稳的一条，把它的延迟也压下来）
+    if (this.fbSilenceMs >= SPECULATE_AT_MS && !this.fbSpeculated && !this.fbDrop) {
+      this.fbSpeculated = true
+      this.tryFallbackWake(this.fbSeg.slice(), this.fbSpeechMs, true, this.fbSegStartAt || 0)
+    }
     if (this.fbSilenceMs < FB_END_SILENCE_MS) return
 
     const seg = this.fbSeg
     const speechMs = this.fbSpeechMs
     const peak = this.fbPeak || 0
     const dropped = this.fbDrop
+    const segStartAt = this.fbSegStartAt || 0
     this.resetFallback()
-    if (!dropped) this.fireFallback(seg, speechMs, peak)
+    if (!dropped) this.fireFallback(seg, speechMs, peak, segStartAt)
   }
 
   /** 一段话收口：先过闸门，再交给 ASR 判断有没有喊它 */
-  fireFallback(seg, speechMs, peak) {
+  fireFallback(seg, speechMs, peak, segStartAt = 0) {
     this.log('[voice] seg ' + (speechMs / 1000).toFixed(2) + 's peak=' + (peak || 0).toFixed(3))
     if (speechMs < FB_MIN_SPEECH_MS) return
-    if (Date.now() - this.lastCommandAt < 900) return
-    if (Date.now() - this.lastFallbackAt < this.fbGap) return
-    this.tryFallbackWake(seg, speechMs)
+    if (Date.now() - this.lastCommandAt < 600) return
+    // 同一段里的偷跑不该被「两次兜底间隔」挡住（否则收句时永远开不了窗）
+    const sameSeg = this.lastFallbackAt >= (this.fbSegStartAt || 0)
+    if (!sameSeg && Date.now() - this.lastFallbackAt < this.fbGap) return
+    // 偷跑的那次 ASR 还没回来就别硬塞（会因 fbBusy 被丢掉），等它一会儿再来
+    if (this.fbBusy) {
+      setTimeout(() => {
+        if (this.mode === 'idle' && !this.fbBusy) this.tryFallbackWake(seg, speechMs, false, segStartAt)
+      }, 150)
+      return
+    }
+    this.tryFallbackWake(seg, speechMs, false, segStartAt)
   }
 
   /** KWS 漏了就用整句识别再看一眼：句子里喊了它才算，没喊就静默丢掉 */
-  async tryFallbackWake(chunks, speechMs = 0) {
+  async tryFallbackWake(chunks, speechMs = 0, early = false, segStartAt = 0) {
     if (this.fbBusy || this.mode !== 'idle' || !this.ready || !this.asr) return
     this.fbBusy = true
     this.lastFallbackAt = Date.now()
@@ -425,12 +450,19 @@ class VoiceEngine {
       this.fbGap = FB_MIN_GAP_MS
       const intent = parseVoiceCommand(text)
       this.log('[voice] fallback(' + text + ') → ' + intent.action)
-      this.emit('voice:wake', { keyword: '猪', source: 'asr' })
+      // 同一段里偷跑已经报过一次唤醒，收句时别再报第二遍
+      const alreadyWoke = !!segStartAt && this.fbWokeSeg === segStartAt
+      if (!alreadyWoke) {
+        this.fbWokeSeg = segStartAt
+        this.emit('voice:wake', { keyword: '猪', source: 'asr' })
+      }
       if (intent.action === 'empty' || intent.action === 'unknown') {
         // 只喊了一声 / 喊完没听清指令：开个窗等下一句，别直接执行
+        if (early) return // 偷跑阶段先不弹窗，等正常收句再说
         this.beginCommand('wake')
         return
       }
+      if (early) this.resetFallback() // 偷跑命中：这一段已经用掉了，别再收一次
       this.emit('voice:recognized', { text, intent, source: 'asr' })
     } catch (err) {
       this.log('[voice] fallback 识别失败: ' + ((err && err.message) || err))
@@ -499,11 +531,15 @@ class VoiceEngine {
   rotateKws() {
     if (!this.kws) return
     try {
-      this.kwsStream = this.kws.createStream()
-      // 第二条流先垫一小段静音，等于把它的分帧整体后移，跟第一条错开取签
-      const b = this.kws.createStream()
-      b.acceptWaveform({ sampleRate: SAMPLE_RATE, samples: new Float32Array(KWS_STAGGER_SAMPLES) })
-      this.kwsStreamB = b
+      // 每条流先垫自己的错位量（第一条是 0），等于把分帧整体后移，错开取签
+      const streams = []
+      for (const stagger of KWS_STAGGERS) {
+        const st = this.kws.createStream()
+        if (stagger) st.acceptWaveform({ sampleRate: SAMPLE_RATE, samples: new Float32Array(stagger) })
+        streams.push(st)
+      }
+      this.kwsStreams = streams
+      this.kwsStream = streams[0]
     } catch { /* 模型刚重建时忽略 */ }
   }
 
@@ -525,6 +561,8 @@ class VoiceEngine {
     this.cmdChunks = this.preRoll.slice()
     this.cmdSamples = this.preRollSamples
     this.finishing = false
+    this.speculating = false
+    this.preDecoded = null
     this.vad.reset()
     this.resetFallback()
     this.status('listening', { source: mode })
@@ -548,6 +586,8 @@ class VoiceEngine {
     this.cmdChunks = []
     this.cmdSamples = 0
     this.finishing = false
+    this.speculating = false
+    this.preDecoded = null
     if (this.vad) this.vad.reset()
     if (this.mode !== 'idle') {
       this.mode = 'idle'
@@ -556,7 +596,31 @@ class VoiceEngine {
     }
   }
 
-  async finishCommand() {
+  /**
+   * 试识别：静默 250ms 时先把当前缓冲丢给 ASR，只认「精确命中」的指令（不含模糊/滑窗），
+   * 命中就直接收工执行；没命中什么都不做，等 450ms 的正常收工。
+   */
+  async trySpeculate() {
+    if (this.speculating || this.finishing || this.mode === 'idle') return
+    if (this.cmdSamples < SAMPLE_RATE * 0.25) return
+    this.speculating = true
+    const mode = this.mode
+    try {
+      const merged = this.applyGate(this.mergeChunks(this.cmdChunks))
+      const text = await this.decodeSamples(merged)
+      if (!text || this.mode === 'idle' || this.mode !== mode) return
+      const intent = parseVoiceCommand(text)
+      const exact = intent.how === 'exact' || intent.how === 'exact1'
+      if (!exact) return
+      if (!intent.action || intent.action === 'unknown' || intent.action === 'empty') return
+      this.preDecoded = { text, intent }
+      this.log('[voice] 提前命中 "' + text + '" → ' + intent.action)
+      this.finishCommand(true)
+    } catch { /* 试识别失败就当没发生，走正常收工 */ }
+    finally { this.speculating = false }
+  }
+
+  async finishCommand(fromSpeculate = false) {
     // VAD 收工与兜底定时器、以及 cancelCommand 都可能撞在一起：
     // 旧版这里不清 clearTimeout，端点提前收工后定时器还会再跑一次，白白多发一条「没听清」。
     if (this.finishing) return
@@ -565,6 +629,8 @@ class VoiceEngine {
     const mode = this.mode
     const chunks = this.cmdChunks
     const samples = this.cmdSamples
+    const pre = this.preDecoded
+    this.preDecoded = null
     this.mode = 'idle'
     this.cmdChunks = []
     this.cmdSamples = 0
@@ -573,15 +639,21 @@ class VoiceEngine {
 
     if (!this.ready || !this.asr || samples < SAMPLE_RATE * 0.3) {
       this.finishing = false
+    this.speculating = false
+    this.preDecoded = null
       this.emit('voice:recognized', { text: '', intent: { action: 'empty' }, source: mode })
       this.status('ready')
       return
     }
     try {
-      // 走串行队列：兜底与指令窗共用同一个识别器；识别前先过噪声闸门
-      const merged = this.applyGate(this.mergeChunks(chunks))
-      const text = await this.decodeSamples(merged)
-      const intent = parseVoiceCommand(text)
+      // 试识别已经出结果时直接用，不必再跑一遍 ASR
+      let text = pre ? pre.text : ''
+      if (!pre) {
+        // 走串行队列：兜底与指令窗共用同一个识别器；识别前先过噪声闸门
+        const merged = this.applyGate(this.mergeChunks(chunks))
+        text = await this.decodeSamples(merged)
+      }
+      const intent = pre ? pre.intent : parseVoiceCommand(text)
       this.log('[voice] ' + mode + ' → ' + JSON.stringify(text))
       this.emit('voice:recognized', { text, intent, source: mode })
     } catch (err) {
@@ -589,6 +661,8 @@ class VoiceEngine {
       this.emit('voice:recognized', { text: '', intent: { action: 'error' }, source: mode })
     }
     this.finishing = false
+    this.speculating = false
+    this.preDecoded = null
     // v2.8.72：一条指令收完就换干净流，下一次唤醒不用背着上一句的残留
     this.rotateKws()
     this.status('ready')

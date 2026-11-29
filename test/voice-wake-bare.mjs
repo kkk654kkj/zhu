@@ -81,9 +81,9 @@ for (const lead of leads) {
 }
 
 ok('单喊一个「猪」，5 种前置静音下至少 4/5 唤醒', hits >= 4, trace.join(' '))
-ok('双流错位已接线（两条 KWS 流）', (() => {
+ok('多流错位已接线（KWS_STAGGERS + kwsStreams）', (() => {
   const src = fs.readFileSync(path.join(ROOT, 'src/main/voice-engine.js'), 'utf8')
-  return /KWS_STAGGER_SAMPLES/.test(src) && /kwsStreamB/.test(src)
+  return /KWS_STAGGERS\s*=\s*\[/.test(src) && /this\.kwsStreams = streams/.test(src)
 })())
 ok('兜底最短语音 ≤200ms（一声「猪」也能进整句识别）', (() => {
   const src = fs.readFileSync(path.join(ROOT, 'src/main/voice-engine.js'), 'utf8')

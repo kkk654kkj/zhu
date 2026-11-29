@@ -1093,7 +1093,7 @@ function main() {
       /prev: \(\) => player\.prev\(true\)/.test(app71))
     ok('v2.8.71：指令窗接 VAD 端点，说完即识别',
       /require\('\.\/voice-vad'\)/.test(engine71) &&
-      /this\.vad = new VadTracker\(\)/.test(engine71) &&
+      /this\.vad = new VadTracker\(\{ endSilenceMs: 450 \}\)/.test(engine71) &&
       /this\.vad\.observeCommand\(samples, sampleRate\)/.test(engine71) &&
       /verdict === 'end' \|\| verdict === 'timeout'/.test(engine71) &&
       (() => { try { return fs.statSync(path.join(ROOT, 'src/main/voice-vad.js')).size > 0 } catch { return false } })())
@@ -1102,21 +1102,21 @@ function main() {
       /this\.finishing = false/.test(engine71))
     ok('v2.8.71/2.8.72：唤醒命中与指令收工都换新 KWS 流（同一条流命中过之后整段漏检）',
       /onWake\(keyword\) \{[\s\S]{0,900}?this\.rotateKws\(\)/.test(engine71) &&
-      /rotateKws\(\) \{[\s\S]{0,80}?if \(!this\.kws\) return[\s\S]{0,200}?this\.kwsStream = this\.kws\.createStream\(\)/.test(engine71) &&
+      /rotateKws\(\) \{[\s\S]{0,120}?if \(!this\.kws\) return[\s\S]{0,400}?this\.kws\.createStream\(\)/.test(engine71) &&
       /this\.rotateKws\(\)[\s\S]{0,120}?this\.status\('ready'\)/.test(engine71) &&
       !/KWS_ROTATE_SAMPLES/.test(engine71) &&
-      /WAKE_LOCKOUT_MS = 400/.test(engine71))
+      /WAKE_LOCKOUT_MS = 250/.test(engine71))
     ok('v2.8.73/2.8.74：整句识别兜底接在 KWS 漏检之后（喊了猪没反应时靠 ASR 捞回来）',
       /const { parseVoiceCommand, hasWakeWord, hasWakeLoose } = require\('\.\/voice-intent'\)/.test(engine71) &&
       /if \(!woke && this\.mode === 'idle'\) this\.trackFallback\(samples, sampleRate, idleRms\)/.test(engine71) &&
-      /async tryFallbackWake\(chunks, speechMs = 0\)/.test(engine71) &&
+      /async tryFallbackWake\(chunks, speechMs = 0/.test(engine71) &&
       /const loose = speechMs > 0 && speechMs <= 1000 && hasWakeLoose\(text\)/.test(engine71) &&
       /if \(!hasWakeWord\(text\) && !loose\) \{/.test(engine71) &&
       /decodeSamples\(merged\)/.test(engine71))
     ok('v2.8.74：兜底阈值放宽 + 长句截断 + 固定间隔 + 麦克风电平体检（给日志留证据）',
       /Math\.max\(0\.008, this\.vad\.noiseFloor \* 1\.6\)/.test(engine71) &&
       /this\.fireFallback\(this\.fbSeg, this\.fbSpeechMs, this\.fbPeak\)/.test(engine71) &&
-      /const FB_MIN_GAP_MS = 700/.test(engine71) &&
+      /const FB_MIN_GAP_MS = 600/.test(engine71) &&
       !/FB_MAX_GAP_MS/.test(engine71) &&
       /noteMic\(rms\)/.test(engine71) &&
       /\[voice\] mic avg=/.test(engine71))
@@ -1132,11 +1132,22 @@ function main() {
       /const merged = this\.applyGate\(this\.mergeChunks\(chunks\)\)/.test(engine71) &&
       /\[voice\] gate keep=/.test(engine71) &&
       /case 'unknown': label = '没听清，再说一次'/.test(read('src/renderer/js/voice-widget.js')))
-    ok('v2.8.77：第二条错位 KWS 流（单字唤醒多一次抽签）+ 兜底 180ms 起收',
-      /const KWS_STAGGER_SAMPLES = 300/.test(engine71) &&
-      /this\.kwsStreamB = b/.test(engine71) &&
-      /for \(const stream of \[this\.kwsStream, this\.kwsStreamB\]\)/.test(engine71) &&
+    ok('v2.8.77/2.8.78：多流错位唤醒 + 兜底 180ms 起收',
+      /const KWS_STAGGERS = \[0, 120, 240, 360\]/.test(engine71) &&
+      /this\.kwsStreams = streams/.test(engine71) &&
+      /for \(const stream of lists\)/.test(engine71) &&
       /const FB_MIN_SPEECH_MS = 180/.test(engine71))
+    ok('v2.8.78：延迟优化（偷跑识别 / 四条错位流 / 端点 450ms / 块 2048）',
+      /const SPECULATE_AT_MS = 250/.test(engine71) &&
+      /async trySpeculate\(\) \{/.test(engine71) &&
+      /this\.finishCommand\(true\)/.test(engine71) &&
+      /KWS_STAGGERS = \[0, 120, 240, 360\]/.test(engine71) &&
+      /new VadTracker\(\{ endSilenceMs: 450 \}\)/.test(engine71) &&
+      /const FB_END_SILENCE_MS = 400/.test(engine71) &&
+      /createScriptProcessor\(2048, 1, 1\)/.test(read('src/renderer/js/voice-widget.js')))
+    const latRun = spawnSync(process.execPath, ['test/voice-latency.mjs'], { cwd: ROOT, encoding: 'utf8' })
+    ok('延迟回归 voice-latency（说完 400ms 内执行，两条路径都要）',
+      latRun.status === 0, (latRun.stdout || '').trim().split('\n').slice(-1)[0])
     const bareRun = spawnSync(process.execPath, ['test/voice-wake-bare.mjs'], { cwd: ROOT, encoding: 'utf8' })
     ok('单字「猪」唤醒回归 voice-wake-bare（5 种前置静音至少 4/5 唤醒）',
       bareRun.status === 0, (bareRun.stdout || '').trim().split('\n').slice(-1)[0])
