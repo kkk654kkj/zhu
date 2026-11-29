@@ -1100,11 +1100,19 @@ function main() {
     ok('v2.8.71：finishCommand 清定时器 + 可重入守卫（端点与兜底不再双发）',
       /if \(this\.finishing\) return[\s\S]{0,160}?clearTimeout\(this\.cmdTimer\)/.test(engine71) &&
       /this\.finishing = false/.test(engine71))
-    ok('v2.8.71：唤醒命中后换新 KWS 流（同一条流命中过之后整段漏检）',
-      /onWake\(keyword\) \{[\s\S]{0,900}?this\.kwsStream = this\.kws\.createStream\(\)/.test(engine71) &&
+    ok('v2.8.71/2.8.72：唤醒命中与指令收工都换新 KWS 流（同一条流命中过之后整段漏检）',
+      /onWake\(keyword\) \{[\s\S]{0,900}?this\.rotateKws\(\)/.test(engine71) &&
+      /rotateKws\(\) \{[\s\S]{0,80}?if \(!this\.kws\) return[\s\S]{0,200}?this\.kwsStream = this\.kws\.createStream\(\)/.test(engine71) &&
+      /this\.rotateKws\(\)[\s\S]{0,120}?this\.status\('ready'\)/.test(engine71) &&
+      !/KWS_ROTATE_SAMPLES/.test(engine71) &&
       /WAKE_LOCKOUT_MS = 400/.test(engine71))
+    ok('v2.8.72：语音面板显示版本号（换装后没重启一眼可见）',
+      /id="voiceVer"/.test(read('src/renderer/index.html')) &&
+      /id="voiceVer"/.test(read('src/renderer/voice-widget.html')) &&
+      /function showVersion\(\)/.test(widget71) &&
+      /showVersion\(\)/.test(widget71))
     const wakeRun = spawnSync(process.execPath, ['test/voice-wake-repeat.mjs'], { cwd: ROOT, encoding: 'utf8' })
-    ok('唤醒可重复性运行时单测 voice-wake-repeat（4 项：连喂三遍都要唤醒 + 说完即识别）',
+    ok('唤醒可重复性运行时单测 voice-wake-repeat（7 项：连喂三遍 + 收工紧接再喊都要唤醒）',
       wakeRun.status === 0, (wakeRun.stdout || '').trim().split('\n').slice(-1)[0])
     ok('v2.8.71：唤醒灵敏度上限压在 boost 2.6（实测 3.2 会四条全哑）',
       /keywordsScore: \+\(0\.9 \+ level \* 0\.34\)/.test(engine71) &&

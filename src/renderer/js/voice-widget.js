@@ -92,6 +92,15 @@
     })
   }
 
+  // v2.8.72：面板上直接写版本号——换装后没重启的话，这里还是旧版本，一眼能看出来
+  function showVersion() {
+    var el = $('voiceVer')
+    if (!el || !api.appInfo) return
+    api.appInfo().then(function (info) {
+      if (info && info.version) el.textContent = 'v' + info.version
+    }).catch(function () {})
+  }
+
   function syncPanel() {
     var en = $('voiceEnabled')
     var wake = $('voiceWake')
@@ -168,6 +177,7 @@
   function init() {
     if (!orb) return
     bindPanel()
+    showVersion()
     if (dock) dock.hidden = false
 
     orb.addEventListener('click', function () {

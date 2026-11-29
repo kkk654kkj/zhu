@@ -206,9 +206,19 @@ class VoiceEngine {
         const r = this.kws.getResult(this.kwsStream)
         if (r && r.keyword) { this.onWake(r.keyword); break }
       }
+      // v2.8.72：这里本来想做「每 20 秒静音处轮换流」，实测反而更差（白噪背景 4 轮只剩 1 轮命中，
+      // 不轮换是 2 轮）—— 轮换会切断正在说的词。所以定时轮换作废，只保留「唤醒命中 / 指令收工」两处换流。
     } catch (err) {
       this.log('[voice] KWS 解码失败: ' + ((err && err.message) || err))
     }
+  }
+
+  /** 换一条干净的 KWS 流（旧流跑久了会漏检，见 onWake 注释里的实测） */
+  rotateKws() {
+    if (!this.kws) return
+    try {
+      this.kwsStream = this.kws.createStream()
+    } catch { /* 模型刚重建时忽略 */ }
   }
 
   onWake(keyword) {
@@ -217,9 +227,7 @@ class VoiceEngine {
     //   同一条流命中过一次之后，后续整段音频全部漏检（P1 中、P2/P3 全哑，P4 才偶发恢复）；
     //   kws.reset(stream) 也不管用（复位 + 垫 1 秒静音照样漏），只有 createStream() 换新流才 4/4 全中。
     // 这就是「喊了猪没反应、要喊好几遍」的主因 —— 每成功唤醒一次，下一次就更容易漏。
-    if (this.kws) {
-      try { this.kwsStream = this.kws.createStream() } catch { /* 模型刚重建时忽略 */ }
-    }
+    this.rotateKws()
     this.beginCommand('wake')
     this.emit('voice:wake', { keyword })
   }
@@ -299,6 +307,8 @@ class VoiceEngine {
       this.emit('voice:recognized', { text: '', intent: { action: 'error' }, source: mode })
     }
     this.finishing = false
+    // v2.8.72：一条指令收完就换干净流，下一次唤醒不用背着上一句的残留
+    this.rotateKws()
     this.status('ready')
   }
 }

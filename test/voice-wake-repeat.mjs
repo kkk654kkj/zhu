@@ -65,14 +65,18 @@ if (!ready) { console.error('模型加载失败: ' + engine.error); process.exit
 
 const PASSES = 3
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-for (let p = 1; p <= PASSES; p++) {
-  for (let i = 0; i < wav.length; i += 1024) {
+async function feedFrom(startSec) {
+  const start = Math.floor(startSec * 16000)
+  for (let i = start; i < wav.length; i += 1024) {
     audioSec = i / 16000
     engine.feed(wav.subarray(i, Math.min(i + 1024, wav.length)), 16000)
     if (i % 10240 === 0) await sleep(2)
   }
-  await sleep(600)
+  await sleep(500)
 }
+
+// 场景一：整段连喂 3 遍（每遍前面约 8 秒环境声）
+for (let p = 1; p <= PASSES; p++) await feedFrom(0)
 
 const wakes = events.filter((e) => e.ev === 'wake')
 const recs = events.filter((e) => e.ev === 'rec')
@@ -88,11 +92,23 @@ ok('说完即识别（唤醒→识别 < 2.5s 音频时长，不是等满 6s 整�
   gaps.length === PASSES && gaps.every((g) => g > 0 && g < 2.5),
   gaps.map((g) => g.toFixed(2) + 's').join(','))
 
-// 唤醒后必须换新流（否则下一遍必漏）
-ok('唤醒命中后 engine.kwsStream 是新建的流', (() => {
-  const src = fs.readFileSync(path.join(ROOT, 'src/main/voice-engine.js'), 'utf8')
-  return /onWake\(keyword\) \{[\s\S]{0,900}?this\.kwsStream = this\.kws\.createStream\(\)/.test(src)
-})())
+// 场景二（用户口径：一次指令完成之后再喊「猪」）：
+// 上一句刚收工、只隔 1.4 秒就再喊 —— 从录音 7s 起喂，前面是环境声，8.45s 就是「猪」
+events.length = 0
+await feedFrom(0)   // 第 1 句：完整指令
+await feedFrom(7)   // 第 2 句：1.4 秒后马上「猪切割」
+await feedFrom(7)   // 第 3 句：同样紧接
+const w2 = events.filter((e) => e.ev === 'wake')
+const r2 = events.filter((e) => e.ev === 'rec')
+ok('指令一收工就再喊「猪」也能应（紧接三句，旧实现在第 2 句必哑）',
+  w2.length === 3 && r2.length === 3 && r2.every((e) => e.action === 'next'),
+  '唤醒 ' + w2.length + ' / 识别 ' + r2.length + (r2.length ? ' → ' + r2.map((e) => e.action).join(',') : ''))
+
+// 实现层：命中与收工都要换新流（定时轮换实测更差，已作废，别再写回来）
+const src = fs.readFileSync(path.join(ROOT, 'src/main/voice-engine.js'), 'utf8')
+ok('唤醒命中后换新 KWS 流', /rotateKws\(\)[\s\S]{0,40}?beginCommand\('wake'\)/.test(src))
+ok('指令收工后也换新流', /this\.rotateKws\(\)[\s\S]{0,80}?this\.status\('ready'\)/.test(src))
+ok('没有残留的定时轮换（20 秒轮换实测更差）', !/KWS_ROTATE_SAMPLES/.test(src))
 
 console.log(fail ? `\n${pass} 通过 / ${fail} 失败` : `\n全部通过（${pass} 项）`)
 process.exit(fail ? 1 : 0)
