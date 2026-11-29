@@ -212,10 +212,13 @@ class VoiceEngine {
   }
 
   onWake(keyword) {
-    // v2.8.71：唤醒命中后复位 KWS 流。旧版让流一路带着「已命中」的残留状态跑，
-    // 第二次唤醒明显更迟钝（用户反馈「再灵敏些」的直接来源之一）。
-    if (this.kws && this.kwsStream) {
-      try { this.kws.reset(this.kwsStream) } catch { /* 模型刚重建时忽略 */ }
+    // v2.8.71：唤醒命中后必须换一条**新的** KWS 流。
+    // 实测（真机录音「猪切割」连喂 4 遍，见 .tmp/kws-freshstream.js 结论）：
+    //   同一条流命中过一次之后，后续整段音频全部漏检（P1 中、P2/P3 全哑，P4 才偶发恢复）；
+    //   kws.reset(stream) 也不管用（复位 + 垫 1 秒静音照样漏），只有 createStream() 换新流才 4/4 全中。
+    // 这就是「喊了猪没反应、要喊好几遍」的主因 —— 每成功唤醒一次，下一次就更容易漏。
+    if (this.kws) {
+      try { this.kwsStream = this.kws.createStream() } catch { /* 模型刚重建时忽略 */ }
     }
     this.beginCommand('wake')
     this.emit('voice:wake', { keyword })
