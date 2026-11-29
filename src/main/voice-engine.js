@@ -26,11 +26,15 @@ const WAKE_LOCKOUT_MS = 400
  * 所以空闲时另开一条「VAD 切句 → Paraformer 识别 → 看有没有喊它」的兜底：
  * KWS 漏了的「猪，下一首」，靠整句识别还能抓到。代价是每段人声多一次 ASR（约 100~200ms）。
  * 没喊它的一律静默丢弃（不弹「没听懂」），并且连续空转会自动降温拉长间隔。 */
-const FB_MIN_SPEECH_MS = 300
+const FB_MIN_SPEECH_MS = 180
 const FB_MAX_SPEECH_MS = 2800
 const FB_END_SILENCE_MS = 650
 const FB_PREROLL_SAMPLES = SAMPLE_RATE * 0.3
 const PRE_ROLL_SAMPLES = SAMPLE_RATE * 0.4
+// v2.8.77：第二条 KWS 流的时间轴故意后移这么多。
+// 实测单字「猪」单流只有 6/10 能中（同一个词、只改前置静音长度就时中时不中），
+// 两条错开的流各算一遍能到 8/10 —— 单字唤醒吃的是分帧对齐的运气，错位等于多抽一次签。
+const KWS_STAGGER_SAMPLES = 300
 
 /* v2.8.75：软件增益（AGC）。
  * 笔记本内置麦在 0.5~1m 外常常只有 RMS 0.01~0.03，KWS 与 Paraformer 都会明显变差。
@@ -62,6 +66,7 @@ class VoiceEngine {
     this.kws = null
     this.asr = null
     this.kwsStream = null
+    this.kwsStreamB = null
     this.ready = false
     this.loading = null
     this.enabled = false
@@ -204,6 +209,9 @@ class VoiceEngine {
     if (this.kwsStream) {
       try { this.kws.reset(this.kwsStream) } catch { /* 模型未就绪时忽略 */ }
     }
+    if (this.kwsStreamB) {
+      try { this.kws.reset(this.kwsStreamB) } catch { /* 模型未就绪时忽略 */ }
+    }
     this.status('off')
   }
 
@@ -217,6 +225,7 @@ class VoiceEngine {
     // 重建 spotter 才能换 boost/阈值；不重新加载 ASR。
     this.kws = null
     this.kwsStream = null
+    this.kwsStreamB = null
     this.ready = false
     this.ensureReady()
   }
@@ -248,11 +257,16 @@ class VoiceEngine {
     let woke = false
     try {
       this.kwsStream.acceptWaveform({ sampleRate: Number(sampleRate) || SAMPLE_RATE, samples })
-      let guard = 0
-      while (this.kws.isReady(this.kwsStream) && guard++ < 32) {
-        this.kws.decode(this.kwsStream)
-        const r = this.kws.getResult(this.kwsStream)
-        if (r && r.keyword) { this.onWake(r.keyword); woke = true; break }
+      if (this.kwsStreamB) this.kwsStreamB.acceptWaveform({ sampleRate: Number(sampleRate) || SAMPLE_RATE, samples })
+      // 两条流都问一遍；谁先中算谁
+      for (const stream of [this.kwsStream, this.kwsStreamB]) {
+        if (woke || !stream) break
+        let guard = 0
+        while (this.kws.isReady(stream) && guard++ < 32) {
+          this.kws.decode(stream)
+          const r = this.kws.getResult(stream)
+          if (r && r.keyword) { this.onWake(r.keyword); woke = true; break }
+        }
       }
       // v2.8.72：这里本来想做「每 20 秒静音处轮换流」，实测反而更差（白噪背景 4 轮只剩 1 轮命中，
       // 不轮换是 2 轮）—— 轮换会切断正在说的词。所以定时轮换作废，只保留「唤醒命中 / 指令收工」两处换流。
@@ -486,6 +500,10 @@ class VoiceEngine {
     if (!this.kws) return
     try {
       this.kwsStream = this.kws.createStream()
+      // 第二条流先垫一小段静音，等于把它的分帧整体后移，跟第一条错开取签
+      const b = this.kws.createStream()
+      b.acceptWaveform({ sampleRate: SAMPLE_RATE, samples: new Float32Array(KWS_STAGGER_SAMPLES) })
+      this.kwsStreamB = b
     } catch { /* 模型刚重建时忽略 */ }
   }
 

@@ -1132,6 +1132,14 @@ function main() {
       /const merged = this\.applyGate\(this\.mergeChunks\(chunks\)\)/.test(engine71) &&
       /\[voice\] gate keep=/.test(engine71) &&
       /case 'unknown': label = '没听清，再说一次'/.test(read('src/renderer/js/voice-widget.js')))
+    ok('v2.8.77：第二条错位 KWS 流（单字唤醒多一次抽签）+ 兜底 180ms 起收',
+      /const KWS_STAGGER_SAMPLES = 300/.test(engine71) &&
+      /this\.kwsStreamB = b/.test(engine71) &&
+      /for \(const stream of \[this\.kwsStream, this\.kwsStreamB\]\)/.test(engine71) &&
+      /const FB_MIN_SPEECH_MS = 180/.test(engine71))
+    const bareRun = spawnSync(process.execPath, ['test/voice-wake-bare.mjs'], { cwd: ROOT, encoding: 'utf8' })
+    ok('单字「猪」唤醒回归 voice-wake-bare（5 种前置静音至少 4/5 唤醒）',
+      bareRun.status === 0, (bareRun.stdout || '').trim().split('\n').slice(-1)[0])
     const gateRun = spawnSync(process.execPath, ['test/voice-gate.mjs'], { cwd: ROOT, encoding: 'utf8' })
     ok('噪声闸门运行时单测 voice-gate（6 项：噪声压到 15% / 人声原样 / 太轻不闸）',
       gateRun.status === 0, (gateRun.stdout || '').trim().split('\n').slice(-1)[0])
