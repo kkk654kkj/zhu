@@ -1,8 +1,14 @@
 'use strict'
 /**
  * 语音指令解析（纯函数，无 Electron / 模型依赖）。
- * 完全离线：不做语义理解，只做「唤醒词剥离 + 关键词优先级 + 槽位提取」。
+ * 完全离线：不做语义理解，只做「唤醒词剥离 + 同音归一 + 关键词优先级 + 近似匹配 + 槽位提取」。
  * 优先级从窄到宽，避免「不要暂停」被当成「暂停」。
+ *
+ * v2.8.73：用户要「极度灵敏、多一个字少一个字都行」——
+ *   ① 唤醒词同音家族扩到 朱 / 珠 / 诸（ASR 常把「猪」写成这几个）；
+ *   ② 常用五个动作（下一首 / 上一首 / 切歌 / 继续播放 / 暂停播放）改成「词表 + 编辑距离」两级：
+ *      先精确，再容忍 1 个字的增删改（levenshtein），所以「下首」「切各」「继续播」都能中；
+ *   ③ 词表只覆盖这几个高频动作，其余（音量/模式/收藏/点歌）仍走精确规则，免得乱认。
  */
 
 const DIGITS = {
@@ -10,64 +16,89 @@ const DIGITS = {
   五: 5, 六: 6, 七: 7, 八: 8, 九: 9
 }
 
+/** 唤醒词（长词在前，避免「小猪」吃掉「小猪小猪」）；含 ASR 常见同音写法 */
+const WAKE_WORDS = [
+  '小猪小猪小猪', '小猪小猪', '猪猪猪', '小猪', '小朱', '小珠',
+  '猪猪', '朱朱', '珠珠', '竹竹', '猪', '朱', '珠', '诸', '竹'
+]
+
+/** 只在「判断这句话是不是在喊它」时放宽到这些字（不做剥离，避免误伤正常词） */
+const WAKE_CHARS = /猪|朱|珠|诸|竹/
+
 /**
- * 中文 ASR 同音误识归一表（v2.8.70 扩到全部指令）。
+ * 中文 ASR 同音误识归一表。
  * 只映射「明显同音、且不可能有别的合法含义」的组合，避免把正常说话误判成指令。
- * 每条按出现顺序执行；长词在前，防止「小猪」吃掉「小猪小猪」。
+ * 每条按出现顺序执行；长词在前。
  */
 const HOMOPHONES = [
   // 切歌家族（真机实测：切歌 → 切割 / 七个）
-  [/切割|切哥|切戈|七个|七哥|七割/g, '切歌'],
-  [/换手歌|换收歌|换首哥/g, '换首歌'],
-  [/条过/g, '跳过'],
+  [/切割|切哥|切戈|切各|切个|七割/g, '切歌'],
+  [/七个|七哥|七各/g, '切歌'],
+  [/换手歌|换收歌|换首哥|换守歌/g, '换首歌'],
+  [/条过|跳锅|挑过/g, '跳过'],
   // 上下曲
-  [/上一瘦|上一受|上一手|上一收/g, '上一首'],
-  [/下一瘦|下一受|下一手|下一收/g, '下一首'],
-  [/上一取|上一曲/g, '上一曲'],
-  [/下一取|下一曲/g, '下一曲'],
+  [/上一瘦|上一受|上一手|上一收|上一守|上一寿|上一搜/g, '上一首'],
+  [/下一瘦|下一受|下一手|下一收|下一守|下一寿|下一搜/g, '下一首'],
+  [/上一取|上一区|上一趋/g, '上一曲'],
+  [/下一取|下一区|下一趋/g, '下一曲'],
   // 播放 / 暂停 / 停止
-  [/波放|播方|播防|播房/g, '播放'],
-  [/暂庭|战停|暂订|战厅/g, '暂停'],
-  [/停只/g, '停止'],
+  [/波放|播方|播防|播房|拨放/g, '播放'],
+  [/暂庭|战停|暂订|战厅|赞停|暂亭/g, '暂停'],
+  [/停只|亭止|停指/g, '停止'],
+  [/继需|继旭/g, '继续'],
+  [/继续波放|继续播方|继续放|接着放|接着播|继续播/g, '继续播放'],
   // 音量 / 静音
-  [/音亮|音良|因量/g, '音量'],
+  [/音亮|音良|因量|阴凉/g, '音量'],
   [/声因/g, '声音'],
-  [/净音|静因|净因/g, '静音'],
+  [/净音|静因|净因|静阴/g, '静音'],
   // 模式
-  [/谁机/g, '随机'],
-  [/单区|单取/g, '单曲'],
+  [/谁机|随几/g, '随机'],
+  [/单区|单取|单去/g, '单曲'],
   [/顺旭/g, '顺序'],
   [/列标/g, '列表'],
   // 收藏 / 快进快退 / 点歌
-  [/手藏|收臧/g, '收藏'],
-  [/块进/g, '快进'],
-  [/块退/g, '快退'],
-  [/点哥/g, '点歌'],
-  [/来一手|来收/g, '来一首']
+  [/手藏|收臧|收仓/g, '收藏'],
+  [/块进|快近/g, '快进'],
+  [/块退|快推/g, '快退'],
+  [/点哥|点个歌|点割/g, '点歌'],
+  [/来一手|来收|来受/g, '来一首']
 ]
 
 function normalize(text) {
   let s = String(text || '')
-    .replace(/[，。！？、,.!?\s~～-]/g, '')
+    .replace(/[，。！？、,.!?\s~～\-—…：:；;]/g, '')
     .replace(/[「」『』“”"']/g, '')
   for (const [re, to] of HOMOPHONES) s = s.replace(re, to)
   return s
 }
 
-/** 唤醒词可能留在识别文本开头，先剥掉（长的在前，避免「小猪」吃掉「小猪小猪」） */
+/** 唤醒词可能留在识别文本开头，先剥掉（长的在前） */
 function stripWake(text) {
+  // 循环剥：口语里会出现「嗯，小猪小猪，下一首」这种叠了礼貌词又叠了唤醒词的
   let s = text
-  for (const w of ['小猪小猪', '猪猪同学', '猪猪', '小猪', '猪']) {
-    if (s.startsWith(w)) s = s.slice(w.length)
+  for (let i = 0; i < 3; i++) {
+    const before = s
+    s = s.replace(/^(给我|帮我|请|麻烦|那个|嗯|啊|哎)/, '')
+    for (const w of WAKE_WORDS) {
+      if (s.startsWith(w)) { s = s.slice(w.length); break }
+    }
+    if (s === before) break
   }
-  return s.replace(/^(给我|帮我|请|麻烦)/, '')
+  return s
+}
+
+/** 这句话里有没有喊它（给「整句识别兜底」判断用：不要求一定在开头，前 4 个字里出现即可） */
+function hasWakeWord(text) {
+  const s = normalize(text)
+  if (!s) return false
+  for (const w of WAKE_WORDS) if (s.startsWith(w)) return true
+  return WAKE_CHARS.test(s.slice(0, 4))
 }
 
 function numberFrom(text) {
   const s = String(text)
   const m = s.match(/(\d{1,3})/)
   if (m) return Math.min(100, Math.max(0, Number(m[1])))
-  // 中文整十：十 / 十五 / 三十 / 四十二
   const cn = s.match(/([二三四五六七八九]?)十([一二三四五六七八九]?)/)
   if (cn) {
     const tens = cn[1] ? DIGITS[cn[1]] : 1
@@ -91,8 +122,105 @@ const MODE_WORDS = [
 ]
 
 /**
+ * 高频动作词表。literal 用于精确命中；fuzzy 用于「差一个字」的近似命中。
+ * 顺序即优先级：停止要排在暂停/播放前面（「停止播放」不能被当成「播放」）。
+ */
+const ACTIONS = [
+  {
+    action: 'next',
+    literal: ['下一首', '下一曲', '下一集', '下一个', '下一支', '下首', '下曲', '下个',
+      '换首歌', '换一首', '换歌', '切歌', '切一首', '切下一首', '跳过', '下一'],
+    fuzzy: ['下一首', '切歌', '换一首']
+  },
+  {
+    action: 'prev',
+    literal: ['上一首', '上一曲', '上一集', '上一个', '上一支', '上首', '上曲', '上个',
+      '前一首', '前曲', '回上一首', '退一首', '上一'],
+    fuzzy: ['上一首']
+  },
+  {
+    action: 'stop',
+    literal: ['停止播放', '停止', '停播', '别放了'],
+    fuzzy: ['停止播放']
+  },
+  {
+    action: 'pause',
+    literal: ['暂停播放', '暂停一下', '暂停', '停一下', '停一停', '停下', '先停', '别放', '停'],
+    fuzzy: ['暂停']
+  },
+  {
+    action: 'play',
+    literal: ['继续播放', '继续听', '继续', '接着播', '接着放', '开始播放'],
+    // 「播放 / 放 / 开始 / 接着」只在整句就是它们时才算，否则「播放晴天」会被当成播放而不是点歌
+    wholeOnly: ['播放', '放', '开始', '接着', '播'],
+    fuzzy: ['继续播放']
+  }
+]
+
+/** 去掉句尾语气词，便于「暂停吧 / 下一首啊」也能近似命中 */
+function trimTail(s) {
+  return String(s).replace(/[吧啊呀哦呢嘛啦呗咯]+$/, '').replace(/[了的]+$/, '')
+}
+
+function levenshtein(a, b) {
+  if (a === b) return 0
+  const m = a.length, n = b.length
+  if (!m) return n
+  if (!n) return m
+  let prev = new Array(n + 1)
+  let cur = new Array(n + 1)
+  for (let j = 0; j <= n; j++) prev[j] = j
+  for (let i = 1; i <= m; i++) {
+    cur[0] = i
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+    }
+    const t = prev; prev = cur; cur = t
+  }
+  return prev[n]
+}
+
+/**
+ * 词表匹配：先精确（含单字），再近似（只容忍 1 个字）。
+ * @returns {{action:string, how:string}|null}
+ */
+function matchAction(body) {
+  const s = trimTail(body)
+  if (!s) return null
+  // ① 精确：长词优先；单字只在整句就是它时才算
+  let best = null
+  for (const a of ACTIONS) {
+    for (const w of a.wholeOnly || []) {
+      if (s === w) { best = { action: a.action, how: 'exact1', len: w.length }; break }
+    }
+    if (best && best.how === 'exact1') break
+    for (const w of a.literal) {
+      if (s.includes(w)) {
+        if (!best || w.length > (best.len || 0)) best = { action: a.action, how: 'exact', len: w.length }
+      }
+    }
+  }
+  if (best) return best
+
+  // ② 近似：整句与候选词编辑距离 ≤1（「下一受吧」「继续播」「切个」这类差一个字的）
+  let near = null
+  for (const a of ACTIONS) {
+    for (const w of a.fuzzy) {
+      const d = levenshtein(s, w)
+      if (d > 1) continue
+      if (near && d === near.d && near.action !== a.action) return { action: 'unknown', how: 'ambiguous' }
+      if (!near || d < near.d || (d === near.d && w.length > (near.len || 0))) {
+        near = { action: a.action, how: 'fuzzy', d, len: w.length }
+      }
+    }
+  }
+  return near ? { action: near.action, how: near.how } : null
+}
+
+/**
  * @param {string} text 识别出的原始文本
- * @returns {{action:string, value?:any, query?:string, raw:string}}
+ * @returns {{action:string, value?:any, query?:string, raw:string, how?:string}}
  */
 function parseVoiceCommand(text) {
   const raw = String(text || '')
@@ -107,23 +235,12 @@ function parseVoiceCommand(text) {
     return { action: 'unknown', raw }
   }
 
-  if (/(下一首|下一曲|下一集|下一个|切歌|切一首|换个歌|换首歌|跳过)/.test(body)) {
-    return { action: 'next', raw }
-  }
-  if (/(上一首|上一曲|上一集|上一个|回到上一)/.test(body)) {
-    return { action: 'prev', raw }
-  }
-  if (/(暂停|停一下|停下|先停)/.test(body)) return { action: 'pause', raw }
-  // 独立成词的「播放」才算继续播放；「停止播放」由上面的 pause/stop 先截断
-  if (/(继续播放|继续|开始播放|开始|播放起来|^播放$)/.test(body)) return { action: 'play', raw }
-  if (/(停止播放|停播)/.test(body)) return { action: 'stop', raw }
-
-  if (/(取消静音|解除静音|别静音|恢复声音)/.test(body)) return { action: 'unmute', raw }
+  if (/(取消静音|解除静音|恢复声音)/.test(body)) return { action: 'unmute', raw }
   if (/(静音|闭嘴|别出声)/.test(body)) return { action: 'mute', raw }
 
   const vol = numberFrom(body)
   if (/(音量|声音)/.test(body)) {
-    if (/(调到|设为|设置成|设为|到)/.test(body) && vol != null) {
+    if (/(调到|设为|设置成|到)/.test(body) && vol != null) {
       return { action: 'volume', value: vol / 100, raw }
     }
     if (/(调大|增大|提高|大声|高一点|大一点|加)/.test(body)) {
@@ -148,14 +265,18 @@ function parseVoiceCommand(text) {
   if (/(快进|前进|往后)/.test(body)) return { action: 'seek', value: 10, raw }
   if (/(快退|后退|往前)/.test(body)) return { action: 'seek', value: -10, raw }
 
-  // 点歌放最后：前面都没命中才把整句当查询词
+  // 点歌必须先于通用「播放」词表，否则「播放晴天」会被当成继续播放
   const playMatch = body.match(/^(播放|来一首|来首|点歌|放一下|放首|我想听|我要听)(.*)$/)
   if (playMatch && playMatch[2]) {
     return { action: 'playSong', query: playMatch[2].replace(/的|_/g, ''), raw }
   }
   if (/^(关闭语音|退出语音|语音关)$/.test(body)) return { action: 'voiceOff', raw }
 
+  // 高频动作：词表 + 近似（含「差一个字」）
+  const hit = matchAction(body)
+  if (hit) return { action: hit.action, raw, how: hit.how }
+
   return { action: 'unknown', raw }
 }
 
-module.exports = { parseVoiceCommand, normalize, stripWake }
+module.exports = { parseVoiceCommand, normalize, stripWake, hasWakeWord, levenshtein, matchAction }

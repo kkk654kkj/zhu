@@ -11,7 +11,7 @@
  *  - 指令解析走 voice-intent.js（纯规则），不经过任何大模型。
  */
 const path = require('path')
-const { parseVoiceCommand } = require('./voice-intent')
+const { parseVoiceCommand, hasWakeWord } = require('./voice-intent')
 const { VadTracker, SAMPLE_RATE } = require('./voice-vad')
 
 const CMD_WINDOW_MS = 6000
@@ -20,6 +20,18 @@ const CLICK_WINDOW_MS = 8000
 const MAX_BUFFER_SAMPLES = SAMPLE_RATE * 8
 // v2.8.71：一条指令收工后只锁 0.4 秒唤醒，连说两句（「下一首」→「上一首」）不用干等。
 const WAKE_LOCKOUT_MS = 400
+
+/* v2.8.73：整句识别兜底。
+ * 单字「猪」在 3.3M KWS 模型上本来就难（60~120ms 音频，跟 竹/主/住/逐 高度混淆）。
+ * 所以空闲时另开一条「VAD 切句 → Paraformer 识别 → 看有没有喊它」的兜底：
+ * KWS 漏了的「猪，下一首」，靠整句识别还能抓到。代价是每段人声多一次 ASR（约 100~200ms）。
+ * 没喊它的一律静默丢弃（不弹「没听懂」），并且连续空转会自动降温拉长间隔。 */
+const FB_MIN_SPEECH_MS = 240
+const FB_MAX_SPEECH_MS = 2800
+const FB_END_SILENCE_MS = 650
+const FB_PREROLL_SAMPLES = SAMPLE_RATE * 0.3
+const FB_MIN_GAP_MS = 1200
+const FB_MAX_GAP_MS = 6000
 
 function assetsDir(app) {
   if (app && app.isPackaged) {
@@ -51,6 +63,18 @@ class VoiceEngine {
     this.finishing = false
     this.vad = new VadTracker()
     this.lastCommandAt = 0
+    // v2.8.73 整句识别兜底的状态
+    this.fbBuf = []            // 预卷（说「猪」之前的 0.3s，避免切掉声母）
+    this.fbBufSamples = 0
+    this.fbSeg = []
+    this.fbSpeechMs = 0
+    this.fbSilenceMs = 0
+    this.fbOn = false
+    this.fbDrop = false
+    this.fbBusy = false
+    this.fbGap = FB_MIN_GAP_MS
+    this.lastFallbackAt = 0
+    this.asrChain = Promise.resolve()
     this.error = null
   }
 
@@ -196,21 +220,137 @@ class VoiceEngine {
       return
     }
     if (!this.wakeEnabled) return
-    this.vad.observeIdle(samples)
+    const idleRms = this.vad.observeIdle(samples)
     if (Date.now() - this.lastCommandAt < WAKE_LOCKOUT_MS) return
+    let woke = false
     try {
       this.kwsStream.acceptWaveform({ sampleRate: Number(sampleRate) || SAMPLE_RATE, samples })
       let guard = 0
       while (this.kws.isReady(this.kwsStream) && guard++ < 32) {
         this.kws.decode(this.kwsStream)
         const r = this.kws.getResult(this.kwsStream)
-        if (r && r.keyword) { this.onWake(r.keyword); break }
+        if (r && r.keyword) { this.onWake(r.keyword); woke = true; break }
       }
       // v2.8.72：这里本来想做「每 20 秒静音处轮换流」，实测反而更差（白噪背景 4 轮只剩 1 轮命中，
       // 不轮换是 2 轮）—— 轮换会切断正在说的词。所以定时轮换作废，只保留「唤醒命中 / 指令收工」两处换流。
     } catch (err) {
       this.log('[voice] KWS 解码失败: ' + ((err && err.message) || err))
     }
+    // KWS 没醒的时候走整句识别兜底（醒了就由指令窗接管，别重复识别同一句）
+    if (!woke && this.mode === 'idle') this.trackFallback(samples, sampleRate, idleRms)
+  }
+
+  /* ---------------- v2.8.73：整句识别兜底 ---------------- */
+
+  resetFallback() {
+    this.fbBuf = []
+    this.fbBufSamples = 0
+    this.fbSeg = []
+    this.fbSpeechMs = 0
+    this.fbSilenceMs = 0
+    this.fbOn = false
+    this.fbDrop = false
+  }
+
+  /** 空闲期切句：说一段就攒一段，静默 650ms 收句后交给 ASR 看有没有喊它 */
+  trackFallback(samples, sampleRate, rms) {
+    if (!this.asr || !this.wakeEnabled) return
+    const dt = samples.length / (Number(sampleRate) || SAMPLE_RATE) * 1000
+    // 预卷：始终保留最近 0.3 秒，切句时一起带上，免得把「猪」的声母切掉
+    this.fbBuf.push(samples)
+    this.fbBufSamples += samples.length
+    while (this.fbBufSamples > FB_PREROLL_SAMPLES && this.fbBuf.length > 1) {
+      const d = this.fbBuf.shift()
+      this.fbBufSamples -= d.length
+    }
+
+    const thr = this.vad.threshold() * 1.2
+    if (rms >= thr) {
+      if (!this.fbOn) {
+        this.fbOn = true
+        this.fbSeg = this.fbBuf.slice()
+        this.fbSpeechMs = dt
+        this.fbSilenceMs = 0
+        this.fbDrop = false
+        return
+      }
+      this.fbSeg.push(samples)
+      this.fbSpeechMs += dt
+      this.fbSilenceMs = 0
+      if (this.fbSpeechMs > FB_MAX_SPEECH_MS) this.fbDrop = true // 太长：不是「喊它+一句指令」，别再喂 ASR
+      return
+    }
+
+    if (!this.fbOn) return
+    this.fbSeg.push(samples)
+    this.fbSilenceMs += dt
+    if (this.fbSilenceMs < FB_END_SILENCE_MS) return
+
+    const seg = this.fbSeg
+    const speechMs = this.fbSpeechMs
+    const dropped = this.fbDrop
+    this.resetFallback()
+
+    if (dropped || speechMs < FB_MIN_SPEECH_MS) return
+    if (Date.now() - this.lastCommandAt < 900) return
+    if (Date.now() - this.lastFallbackAt < this.fbGap) return
+    this.tryFallbackWake(seg)
+  }
+
+  /** KWS 漏了就用整句识别再看一眼：句子里喊了它才算，没喊就静默丢掉 */
+  async tryFallbackWake(chunks) {
+    if (this.fbBusy || this.mode !== 'idle' || !this.ready || !this.asr) return
+    this.fbBusy = true
+    this.lastFallbackAt = Date.now()
+    try {
+      const merged = this.mergeChunks(chunks)
+      const text = await this.decodeSamples(merged)
+      if (!text) return
+      if (this.mode !== 'idle') return // 这期间 KWS 已经醒了，交给指令窗
+      if (!hasWakeWord(text)) {
+        // 连续空转就降温，避免放歌时每段人声都跑一次 ASR
+        this.fbGap = Math.min(FB_MAX_GAP_MS, Math.round(this.fbGap * 2))
+        return
+      }
+      this.fbGap = FB_MIN_GAP_MS
+      const intent = parseVoiceCommand(text)
+      this.log('[voice] fallback(' + text + ') → ' + intent.action)
+      this.emit('voice:wake', { keyword: '猪', source: 'asr' })
+      if (intent.action === 'empty' || intent.action === 'unknown') {
+        // 只喊了一声 / 喊完没听清指令：开个窗等下一句，别直接执行
+        this.beginCommand('wake')
+        return
+      }
+      this.emit('voice:recognized', { text, intent, source: 'asr' })
+    } catch (err) {
+      this.log('[voice] fallback 识别失败: ' + ((err && err.message) || err))
+    } finally {
+      this.fbBusy = false
+    }
+  }
+
+  mergeChunks(chunks) {
+    let total = 0
+    for (const c of chunks) total += c.length
+    const merged = new Float32Array(total)
+    let at = 0
+    for (const c of chunks) { merged.set(c, at); at += c.length }
+    return merged
+  }
+
+  /** 串行跑 ASR：兜底与指令窗共用同一条识别器，别并发 */
+  decodeSamples(samples) {
+    const run = this.asrChain.then(async () => {
+      if (!this.asr) return ''
+      const stream = this.asr.createStream()
+      stream.acceptWaveform({ sampleRate: SAMPLE_RATE, samples })
+      const result = this.asr.decodeAsync
+        ? await this.asr.decodeAsync(stream)
+        : (this.asr.decode(stream), this.asr.getResult(stream))
+      return (result && result.text) || ''
+    })
+    this.asrChain = run.then(() => {}, () => {})
+    return run
   }
 
   /** 换一条干净的 KWS 流（旧流跑久了会漏检，见 onWake 注释里的实测） */
@@ -239,6 +379,7 @@ class VoiceEngine {
     this.cmdSamples = 0
     this.finishing = false
     this.vad.reset()
+    this.resetFallback()
     this.status('listening', { source: mode })
     // 整窗只是兜底：正常情况下 VAD 会在 700ms 静默后先收工
     this.cmdTimer = setTimeout(() => this.finishCommand(), ms)
@@ -290,15 +431,9 @@ class VoiceEngine {
       return
     }
     try {
-      const merged = new Float32Array(samples)
-      let at = 0
-      for (const c of chunks) { merged.set(c, at); at += c.length }
-      const stream = this.asr.createStream()
-      stream.acceptWaveform({ sampleRate: SAMPLE_RATE, samples: merged })
-      const result = this.asr.decodeAsync
-        ? await this.asr.decodeAsync(stream)
-        : (this.asr.decode(stream), this.asr.getResult(stream))
-      const text = (result && result.text) || ''
+      // 走串行队列：兜底与指令窗共用同一个识别器
+      const merged = this.mergeChunks(chunks)
+      const text = await this.decodeSamples(merged)
       const intent = parseVoiceCommand(text)
       this.log('[voice] ' + mode + ' → ' + JSON.stringify(text))
       this.emit('voice:recognized', { text, intent, source: mode })

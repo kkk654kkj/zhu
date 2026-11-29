@@ -1106,6 +1106,20 @@ function main() {
       /this\.rotateKws\(\)[\s\S]{0,120}?this\.status\('ready'\)/.test(engine71) &&
       !/KWS_ROTATE_SAMPLES/.test(engine71) &&
       /WAKE_LOCKOUT_MS = 400/.test(engine71))
+    ok('v2.8.73：整句识别兜底接在 KWS 漏检之后（喊了猪没反应时靠 ASR 捞回来）',
+      /const { parseVoiceCommand, hasWakeWord } = require\('\.\/voice-intent'\)/.test(engine71) &&
+      /if \(!woke && this\.mode === 'idle'\) this\.trackFallback\(samples, sampleRate, idleRms\)/.test(engine71) &&
+      /async tryFallbackWake\(chunks\)/.test(engine71) &&
+      /if \(!hasWakeWord\(text\)\) \{/.test(engine71) &&
+      /decodeSamples\(merged\)/.test(engine71))
+    const fbRun = spawnSync(process.execPath, ['test/voice-fallback.mjs'], { cwd: ROOT, encoding: 'utf8' })
+    ok('整句识别兜底运行时单测 voice-fallback（6 项：KWS 哑火也能唤醒 / 没喊它不执行）',
+      fbRun.status === 0, (fbRun.stdout || '').trim().split('\n').slice(-1)[0])
+    ok('v2.8.73：唤醒同音（朱/珠/诸/竹）与五个高频动作的近似匹配',
+      /const WAKE_WORDS = \[/.test(read('src/main/voice-intent.js')) &&
+      /'诸', '竹'/.test(read('src/main/voice-intent.js')) &&
+      /function matchAction\(body\)/.test(read('src/main/voice-intent.js')) &&
+      /function levenshtein\(a, b\)/.test(read('src/main/voice-intent.js')))
     ok('v2.8.72：语音面板显示版本号（换装后没重启一眼可见）',
       /id="voiceVer"/.test(read('src/renderer/index.html')) &&
       /id="voiceVer"/.test(read('src/renderer/voice-widget.html')) &&

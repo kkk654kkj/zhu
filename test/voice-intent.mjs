@@ -3,7 +3,7 @@ import { createRequire } from 'node:module'
 import assert from 'node:assert/strict'
 
 const require = createRequire(import.meta.url)
-const { parseVoiceCommand, stripWake, normalize } = require('../src/main/voice-intent.js')
+const { parseVoiceCommand, stripWake, normalize, hasWakeWord, levenshtein } = require('../src/main/voice-intent.js')
 
 const cases = [
   ['猪，给我切歌', 'next'],
@@ -43,13 +43,39 @@ const cases = [
   ['猪，快进', 'seek'],
   ['猪，播放晴天', 'playSong'],
   ['不要暂停', 'play'],
-  ['嗯嗯啊啊', 'unknown']
+  ['嗯嗯啊啊', 'unknown'],
+  // v2.8.73：唤醒词同音（朱 / 珠 / 诸）+ 叠唤醒 + 礼貌词
+  ['朱下一首', 'next'],
+  ['珠，上一首', 'prev'],
+  ['嗯，小猪小猪，下一首', 'next'],
+  ['小猪小猪小猪切歌', 'next'],
+  // v2.8.73：常用动作「多一个字少一个字」也要认
+  ['猪，下首', 'next'],
+  ['猪，切各', 'next'],
+  ['猪，切个', 'next'],
+  ['猪，上首', 'prev'],
+  ['猪，前一首', 'prev'],
+  ['猪，换一首', 'next'],
+  ['猪，继续播', 'play'],
+  ['猪，接着放', 'play'],
+  ['猪，暂停吧', 'pause'],
+  ['猪，暂停播放', 'pause'],
+  ['猪，下一首吧', 'next'],
+  ['猪，继续播发', 'play'],
+  ['猪，暂停昂', 'pause']
 ]
 for (const [text, action] of cases) {
   assert.equal(parseVoiceCommand(text).action, action, text)
 }
 assert.equal(stripWake(normalize('小猪小猪，切歌')), '切歌')
 assert.equal(parseVoiceCommand('猪，音量调到三十').value, 0.3)
+// v2.8.73：唤醒判断（整句识别兜底靠它）与单字唤醒只算「唤醒」不算指令
+assert.equal(parseVoiceCommand('猪').action, 'empty')
+assert.equal(parseVoiceCommand('小朱小朱').action, 'empty')
+assert.equal(hasWakeWord('猪'), true)
+assert.equal(hasWakeWord('朱，下一首'), true)
+assert.equal(hasWakeWord('今天天气不错'), false)
+assert.equal(levenshtein('下一首', '上一首'), 1)
 assert.equal(parseVoiceCommand('猪，播放周杰伦的晴天').query, '周杰伦晴天')
 
 console.log('voice-intent: ' + cases.length + ' cases passed')
