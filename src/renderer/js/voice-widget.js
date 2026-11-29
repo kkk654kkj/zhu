@@ -72,7 +72,7 @@
       audio: {
         echoCancellation: true,
         noiseSuppression: false,
-        autoGainControl: true,
+        autoGainControl: false,
         channelCount: 1
       }
     }).then(function (stream) {

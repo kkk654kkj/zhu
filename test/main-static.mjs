@@ -1120,6 +1120,16 @@ function main() {
       !/FB_MAX_GAP_MS/.test(engine71) &&
       /noteMic\(rms\)/.test(engine71) &&
       /\[voice\] mic avg=/.test(engine71))
+    ok('v2.8.75：软件增益（AGC）接在麦克风入口，抬升有上限且限幅',
+      /samples = this\.applyGain\(samples\)/.test(engine71) &&
+      /updateGain\(samples\) \{/.test(engine71) &&
+      /const AGC_TARGET = 0\.12/.test(engine71) &&
+      /const AGC_MAX = 6/.test(engine71) &&
+      /out\[i\] = v > 1 \? 1 : \(v < -1 \? -1 : v\)/.test(engine71) &&
+      /' gain=' \+ this\.gain\.toFixed\(2\)/.test(engine71))
+    const gainRun = spawnSync(process.execPath, ['test/voice-gain.mjs'], { cwd: ROOT, encoding: 'utf8' })
+    ok('软件增益运行时单测 voice-gain（7 项：×0.05 也要能唤醒 / 不破音 / 上限 ×6）',
+      gainRun.status === 0, (gainRun.stdout || '').trim().split('\n').slice(-1)[0])
     const fbRun = spawnSync(process.execPath, ['test/voice-fallback.mjs'], { cwd: ROOT, encoding: 'utf8' })
     ok('整句识别兜底运行时单测 voice-fallback（6 项：KWS 哑火也能唤醒 / 没喊它不执行）',
       fbRun.status === 0, (fbRun.stdout || '').trim().split('\n').slice(-1)[0])
@@ -1141,10 +1151,11 @@ function main() {
       /keywordsThreshold: \+\(0\.42 - level \* 0\.075\)/.test(engine71) &&
       /zh ū @猪/.test(kw71) &&
       /@小猪小猪小猪/.test(kw71) && /@小猪/.test(kw71) && !/:\d/.test(kw71))
-    ok('v2.8.71：麦克风关降噪、开自动增益',
+    ok('v2.8.71/2.8.75：麦克风关降噪与浏览器增益，软件增益由主进程做',
       /noiseSuppression: false/.test(widget71) &&
-      /autoGainControl: true/.test(widget71) &&
-      /echoCancellation: true/.test(widget71))
+      /autoGainControl: false/.test(widget71) &&
+      /echoCancellation: true/.test(widget71) &&
+      /applyGain\(samples\)/.test(engine71))
   }
 
   console.log('\n' + (fail ? `${fail} 项失败 / ${pass} 项通过` : `全部通过（${pass} 项）`))

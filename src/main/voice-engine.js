@@ -31,6 +31,15 @@ const FB_MAX_SPEECH_MS = 2800
 const FB_END_SILENCE_MS = 650
 const FB_PREROLL_SAMPLES = SAMPLE_RATE * 0.3
 const PRE_ROLL_SAMPLES = SAMPLE_RATE * 0.4
+
+/* v2.8.75：软件增益（AGC）。
+ * 笔记本内置麦在 0.5~1m 外常常只有 RMS 0.01~0.03，KWS 与 Paraformer 都会明显变差。
+ * 这里按「最近一段时间的最大音量」把信号抬到约 0.12 的目标电平，只在确实小的时候抬，
+ * 抬升上限 ×6，慢速平滑（避免忽大忽小），并且抬完做硬限幅防破音。 */
+const AGC_TARGET = 0.12
+const AGC_MAX = 6
+const AGC_MIN_LEVEL = 0.008
+const AGC_DECAY = 0.99
 // 两次兜底识别之间至少隔 0.7 秒。原先是「空转就翻倍降温」，实测反而把真正的那一句饿死了
 // （噪声小段先吃掉配额，2 秒后的「猪」直接被跳过），所以改回固定间隔。
 const FB_MIN_GAP_MS = 700
@@ -83,6 +92,9 @@ class VoiceEngine {
     // 真机日志里出现过「什么了好贝」这种把声母切掉后的乱码。
     this.preRoll = []
     this.preRollSamples = 0
+    // v2.8.75 软件增益
+    this.gain = 1
+    this.gainLevel = 0
     this.error = null
   }
 
@@ -212,8 +224,9 @@ class VoiceEngine {
   /** 渲染层送来的 16kHz 单声道 PCM */
   feed(input, sampleRate = SAMPLE_RATE) {
     if (!this.enabled || !this.ready) return
-    const samples = input instanceof Float32Array ? input : new Float32Array(input || [])
+    let samples = input instanceof Float32Array ? input : new Float32Array(input || [])
     if (!samples.length) return
+    samples = this.applyGain(samples)
     if (this.mode !== 'idle') {
       this.cmdChunks.push(samples)
       this.cmdSamples += samples.length
@@ -250,6 +263,36 @@ class VoiceEngine {
     if (!woke && this.mode === 'idle') this.trackFallback(samples, sampleRate, idleRms)
   }
 
+  /* ---------------- 软件增益（v2.8.75） ---------------- */
+
+  /** 按最近的最大音量把话抬到目标电平；只在偏小时抬，最多 ×6 */
+  applyGain(samples) {
+    const g = this.updateGain(samples)
+    if (g <= 1.001) return samples
+    const out = new Float32Array(samples.length)
+    for (let i = 0; i < samples.length; i++) {
+      const v = samples[i] * g
+      out[i] = v > 1 ? 1 : (v < -1 ? -1 : v)
+    }
+    return out
+  }
+
+  updateGain(samples) {
+    let sum = 0
+    for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i]
+    const rms = Math.sqrt(sum / samples.length)
+    // 慢衰减地跟住「最近最大的那点音量」
+    this.gainLevel = Math.max(rms, this.gainLevel * AGC_DECAY)
+    const level = Math.max(this.gainLevel, AGC_MIN_LEVEL)
+    const target = Math.min(AGC_MAX, Math.max(1, AGC_TARGET / level))
+    // 平滑：升得快一点（约 4 块到位），降得慢（避免背景一响就掉增益）
+    const k = target > this.gain ? 0.25 : 0.05
+    this.gain += (target - this.gain) * k
+    if (this.gain < 1) this.gain = 1
+    if (this.gain > AGC_MAX) this.gain = AGC_MAX
+    return this.gain
+  }
+
   /* ---------------- 唤醒前预卷（v2.8.74） ---------------- */
 
   pushPreRoll(samples) {
@@ -272,6 +315,7 @@ class VoiceEngine {
     if (Date.now() - st.at < 5000) return
     const avg = st.sum / Math.max(1, st.n)
     this.log('[voice] mic avg=' + avg.toFixed(4) + ' peak=' + st.max.toFixed(4) +
+      ' gain=' + this.gain.toFixed(2) +
       ' floor=' + this.vad.noiseFloor.toFixed(4) + ' thr=' + this.vad.threshold().toFixed(4) +
       ' mode=' + this.mode)
     st.sum = 0; st.n = 0; st.max = 0; st.at = Date.now()

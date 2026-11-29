@@ -1,0 +1,108 @@
+#!/usr/bin/env node
+'use strict'
+/**
+ * 软件增益（AGC）单测 · v2.8.75
+ *
+ * 笔记本内置麦在 0.5~1m 外常常只有 RMS 0.01~0.03，KWS 与 Paraformer 都会明显变差。
+ * 引擎现在按「最近最大音量」把话抬到约 0.12 的目标电平（最多 ×6，慢速平滑，抬完限幅）。
+ *
+ * 本测试验证：
+ *   ① 轻微/很小声的录音也要能唤醒并识别（×0.3 与 ×0.05 两档）；
+ *   ② 正常音量不被动增益（×1 时增益 ≤1.2，避免平白削顶）；
+ *   ③ 增益有上限（×6），不会把静音也放大到破音。
+ *
+ * 不启窗口、不碰麦克风、不出声。用法：node test/voice-gain.mjs
+ */
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
+
+const require = createRequire(import.meta.url)
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const { VoiceEngine } = require(path.join(ROOT, 'src/main/voice-engine.js'))
+
+let pass = 0, fail = 0
+const ok = (name, cond, extra = '') => {
+  if (cond) { pass++; console.log('  ✓ ' + name + (extra ? '  [' + extra + ']' : '')) }
+  else { fail++; console.log('  ✗ ' + name + (extra ? '  [' + extra + ']' : '')) }
+}
+
+function readWav(p) {
+  const b = fs.readFileSync(p)
+  let o = 12, data = null
+  while (o < b.length - 8) {
+    const id = b.toString('ascii', o, o + 4)
+    const sz = b.readUInt32LE(o + 4)
+    if (id === 'data') data = b.subarray(o + 8, o + 8 + sz)
+    o += 8 + sz + (sz % 2)
+  }
+  const n = Math.floor(data.length / 2)
+  const out = new Float32Array(n)
+  for (let i = 0; i < n; i++) out[i] = data.readInt16LE(i * 2) / 32768
+  return out
+}
+const wav = readWav(path.join(ROOT, 'test/fixtures/voice-zhu-cut.wav'))
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const scale = (a, k) => { const o = new Float32Array(a.length); for (let i = 0; i < a.length; i++) o[i] = a[i] * k; return o }
+
+async function runAt(k) {
+  const events = []
+  const engine = new VoiceEngine({
+    app: { isPackaged: false, getAppPath: () => ROOT },
+    emit: (ch, p) => {
+      if (ch === 'voice:wake') events.push('wake')
+      if (ch === 'voice:recognized') events.push('rec:' + (p.intent && p.intent.action))
+    },
+    getSettings: () => ({}),
+    log: () => {}
+  })
+  engine.enabled = true
+  const ready = await engine.ensureReady()
+  if (!ready) { console.error('模型加载失败: ' + engine.error); process.exit(1) }
+  const src = scale(wav, k)
+  for (let i = 0; i < src.length; i += 1024) {
+    engine.feed(src.subarray(i, Math.min(i + 1024, src.length)), 16000)
+    if (i % 10240 === 0) await sleep(2)
+  }
+  await sleep(1000)
+  return { events, gain: engine.gain }
+}
+
+// ① 正常音量：不该被明显增益
+{
+  const r = await runAt(1)
+  ok('正常音量唤醒 + 识别', r.events.includes('wake') && r.events.includes('rec:next'),
+    r.events.join(',') + ' gain=' + r.gain.toFixed(2))
+  ok('正常音量不被动增益（≤1.2）', r.gain <= 1.2, 'gain=' + r.gain.toFixed(2))
+}
+
+// ② 小声（×0.3）：仍要认出
+{
+  const r = await runAt(0.3)
+  ok('小声（×0.3）也能唤醒 + 识别', r.events.includes('wake') && r.events.includes('rec:next'),
+    r.events.join(',') + ' gain=' + r.gain.toFixed(2))
+  ok('小声时增益确实抬起来了（>1.3）', r.gain > 1.3, 'gain=' + r.gain.toFixed(2))
+}
+
+// ③ 极小（×0.05）：增益顶到上限也要能认
+{
+  const r = await runAt(0.05)
+  ok('极小（×0.05）也能唤醒 + 识别', r.events.includes('wake') && r.events.includes('rec:next'),
+    r.events.join(',') + ' gain=' + r.gain.toFixed(2))
+  ok('增益不超过 ×6', r.gain <= 6.001, 'gain=' + r.gain.toFixed(2))
+}
+
+// ④ 限幅：把满幅方波喂进去，输出不能超过 ±1
+{
+  const engine = new VoiceEngine({ app: {}, emit: () => {}, getSettings: () => ({}), log: () => {} })
+  engine.gain = 6
+  const loud = new Float32Array(2048).fill(0.9)
+  const out = engine.applyGain(loud)
+  let max = 0
+  for (let i = 0; i < out.length; i++) max = Math.max(max, Math.abs(out[i]))
+  ok('抬升后做硬限幅（不破音）', max <= 1.0001, 'max=' + max.toFixed(3))
+}
+
+console.log(fail ? `\n${pass} 通过 / ${fail} 失败` : `\n全部通过（${pass} 项）`)
+process.exit(fail ? 1 : 0)
