@@ -12,8 +12,9 @@ const path = require('path')
 const { parseVoiceCommand } = require('./voice-intent')
 
 const SAMPLE_RATE = 16000
-const CMD_WINDOW_MS = 4000
-const CLICK_WINDOW_MS = 5000
+const CMD_WINDOW_MS = 6000
+// v2.8.66：点挂件后用户常会先想一下再说，5 秒太紧（实测出现「没听清」）；放宽到 8 秒。
+const CLICK_WINDOW_MS = 8000
 const MAX_BUFFER_SAMPLES = SAMPLE_RATE * 8
 
 function assetsDir(app) {

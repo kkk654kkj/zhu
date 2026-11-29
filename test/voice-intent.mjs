@@ -7,6 +7,10 @@ const { parseVoiceCommand, stripWake, normalize } = require('../src/main/voice-i
 
 const cases = [
   ['猪，给我切歌', 'next'],
+  // 真机录音实测：说「猪，切歌」，Paraformer 出「猪切割」
+  ['猪切割', 'next'],
+  ['猪切哥', 'next'],
+  ['小猪小猪下一瘦', 'next'],
   ['小猪小猪，下一首', 'next'],
   ['猪 上一曲', 'prev'],
   ['猪，暂停', 'pause'],

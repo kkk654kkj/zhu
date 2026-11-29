@@ -149,7 +149,7 @@
       case 'voiceOff': patch('enabled', false); label = '语音已关闭'; break
       case 'empty': label = '没听清，再说一次'; break
       case 'error': label = '识别失败'; break
-      case 'unknown': label = '这条指令还不会'; break
+      case 'unknown': label = '没听懂「' + String(intent.raw || '') + '」，试试说「切歌」'; break
       default: return
     }
     say(label)
@@ -163,7 +163,7 @@
     orb.addEventListener('click', function () {
       if (panel) panel.hidden = true
       api.voiceClickTalk().catch(function () {})
-      say('在听，请说指令…', 4000)
+      say('在听，请说指令…', 8000)
     })
     orb.addEventListener('contextmenu', function (e) {
       e.preventDefault()
@@ -176,7 +176,7 @@
       orb.classList.toggle('listening', s.state === 'listening')
       orb.classList.toggle('error', s.state === 'error')
       syncPanel()
-      if (s.state === 'listening') say('在听，请说指令…', 4000)
+      if (s.state === 'listening') say('在听，请说指令…', 8000)
       else if (s.state === 'error') say('语音模型加载失败：' + (s.error || '未知错误'), 6000)
       else if (s.state === 'ready' || s.state === 'off') {
         if (s.enabled) startMic()
@@ -185,7 +185,7 @@
     })
     api.onVoiceWake(function (p) {
       orb.classList.add('listening')
-      say('听到「' + ((p && p.keyword) || '唤醒词') + '」，请说指令…', 4000)
+      say('听到「' + ((p && p.keyword) || '唤醒词') + '」，请说指令…', 6000)
     })
     api.onVoiceRecognized(function (p) {
       orb.classList.remove('listening')
