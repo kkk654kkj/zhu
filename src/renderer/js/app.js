@@ -139,7 +139,9 @@ async function createAudioEngine(settings) {
   // v2.8.65：把播放动作暴露给离线语音挂件。只给动作，不把 player 实例整个泄漏出去。
   window.LxVoiceController = {
     next: () => player.next(),
-    prev: () => player.prev(),
+    // v2.8.71：语音「上一首」必须真的退一首。force=true 绕开「超过 3 秒回本曲开头」，
+    // 否则说完指令时新曲早过了 3 秒，永远只是在重放当前这首。
+    prev: () => player.prev(true),
     toggle: () => {
       if (!player.current && state.visible.length) player.setQueue(state.visible, 0, true)
       else player.toggle()

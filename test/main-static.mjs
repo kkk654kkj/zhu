@@ -1074,6 +1074,46 @@ function main() {
       /@猪/.test(tryRead65('src/assets/voice/kws/keywords.txt')))
   }
 
+  {
+    // v2.8.71：语音「上一首」必须真的退一首 + 说完就识别 + 单字「猪」拉到最灵敏
+    const vadRun = spawnSync(process.execPath, ['test/voice-vad.mjs'], { cwd: ROOT, encoding: 'utf8' })
+    ok('端点检测运行时单测 voice-vad（17 项：说完即收工 / 咳嗽不算 / 换气不切断）',
+      vadRun.status === 0, (vadRun.stdout || '').trim().split('\n').slice(-1)[0])
+    const prevRun = spawnSync(process.execPath, ['test/prev-force.mjs'], { cwd: ROOT, encoding: 'utf8' })
+    ok('上一首口径运行时单测 prev-force（7 项：force 切曲 / 无参回本曲 / 回绕）',
+      prevRun.status === 0, (prevRun.stdout || '').trim().split('\n').slice(-1)[0])
+    const player71 = read('src/renderer/js/player.js')
+    const app71 = read('src/renderer/js/app.js')
+    const engine71 = read('src/main/voice-engine.js')
+    const widget71 = read('src/renderer/js/voice-widget.js')
+    const kw71 = read('src/assets/voice/kws/keywords.txt')
+    ok('v2.8.71：prev 支持 force，语音「上一首」绕开「超过 3 秒回本曲」',
+      /prev\(force = false\) \{/.test(player71) &&
+      /if \(!force && this\.audio\.currentTime > 3\) \{ this\.seek\(0\); return \}/.test(player71) &&
+      /prev: \(\) => player\.prev\(true\)/.test(app71))
+    ok('v2.8.71：指令窗接 VAD 端点，说完即识别',
+      /require\('\.\/voice-vad'\)/.test(engine71) &&
+      /this\.vad = new VadTracker\(\)/.test(engine71) &&
+      /this\.vad\.observeCommand\(samples, sampleRate\)/.test(engine71) &&
+      /verdict === 'end' \|\| verdict === 'timeout'/.test(engine71) &&
+      (() => { try { return fs.statSync(path.join(ROOT, 'src/main/voice-vad.js')).size > 0 } catch { return false } })())
+    ok('v2.8.71：finishCommand 清定时器 + 可重入守卫（端点与兜底不再双发）',
+      /if \(this\.finishing\) return[\s\S]{0,160}?clearTimeout\(this\.cmdTimer\)/.test(engine71) &&
+      /this\.finishing = false/.test(engine71))
+    ok('v2.8.71：唤醒命中后复位 KWS 流（第二次唤醒不再迟钝）',
+      /onWake\(keyword\) \{[\s\S]{0,320}?this\.kws\.reset\(this\.kwsStream\)/.test(engine71) &&
+      /WAKE_LOCKOUT_MS = 400/.test(engine71))
+    ok('v2.8.71：唤醒灵敏度上限压在 boost 2.6（实测 3.2 会四条全哑）',
+      /keywordsScore: \+\(0\.9 \+ level \* 0\.34\)/.test(engine71) &&
+      /keywordsThreshold: \+\(0\.42 - level \* 0\.075\)/.test(engine71) &&
+      /zh ū @猪/.test(kw71) &&
+      /@小猪小猪小猪/.test(kw71) && /@小猪/.test(kw71) && !/:\d/.test(kw71))
+    ok('v2.8.71：麦克风关降噪、开自动增益',
+      /noiseSuppression: false/.test(widget71) &&
+      /autoGainControl: true/.test(widget71) &&
+      /echoCancellation: true/.test(widget71))
+  }
+
   console.log('\n' + (fail ? `${fail} 项失败 / ${pass} 项通过` : `全部通过（${pass} 项）`))
   process.exit(fail ? 1 : 0)
 }

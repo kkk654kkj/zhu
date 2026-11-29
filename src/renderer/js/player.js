@@ -409,10 +409,16 @@ class Player extends Emitter {
     this._loadCurrent(true)
   }
 
-  prev() {
+  /**
+   * @param {boolean} [force] true = 一定切到上一首，不再走「超过 3 秒回本曲开头」。
+   *   v2.8.71：语音「上一首」必须走 force。旧版语音指令要等指令窗跑完才执行，
+   *   那时新曲已经播过 3 秒，prev 就被 3 秒规则截成「重播本曲」——
+   *   用户看到的现象是「说完下一首再说上一首，只是在重放这首，要来回两三次才退回去」。
+   */
+  prev(force = false) {
     if (!this.tracks.length) return
-    // 播放超过 3 秒时，"上一首"回到本曲开头
-    if (this.audio.currentTime > 3) { this.seek(0); return }
+    // 播放超过 3 秒时，"上一首"回到本曲开头（鼠标/键盘的常规操作习惯；语音走 force 绕过）
+    if (!force && this.audio.currentTime > 3) { this.seek(0); return }
     if (this.mode === 'shuffle') {
       this.index = this._nextShuffleIndex(-1)
     } else {

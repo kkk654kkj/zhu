@@ -65,8 +65,16 @@
   }
 
   function doStartMic() {
+    // v2.8.71：关掉 noiseSuppression。浏览器默认的降噪会把「轻声说的单字『猪』」当底噪吃掉，
+    // 这是唤醒词不灵的主要来源之一；回声消除保留（避免音乐串进麦克风自我唤醒），
+    // 自动增益打开，远一点、小一点的声音也能抬起来。
     navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 }
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: false,
+        autoGainControl: true,
+        channelCount: 1
+      }
     }).then(function (stream) {
       micStream = stream
       var AC = window.AudioContext || window.webkitAudioContext
