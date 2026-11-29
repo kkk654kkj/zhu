@@ -202,5 +202,19 @@ contextBridge.exposeInMainWorld('api', {
   /** 独占输出设备被拔掉 / 插回来 */
   onDeviceLost: (cb) => on('device-lost', cb),
   /** 第二实例带来的关联文件路径 */
-  onOpenFiles: (cb) => on('open-files', cb)
+  onOpenFiles: (cb) => on('open-files', cb),
+
+  /* ---- v2.8.65：离线语音挂件（本地版专用） ---- */
+  voiceState: () => invoke('voice:state'),
+  voiceFeed: (samples, sampleRate) => ipcRenderer.send('voice:feed', { samples, sampleRate }),
+  voiceClickTalk: () => invoke('voice:clickTalk'),
+  voicePatch: (patch) => invoke('voice:patch', patch),
+  voiceOpenFloating: () => invoke('voice:openFloating'),
+  voiceCloseFloating: () => invoke('voice:closeFloating'),
+  voiceIsFloatingOpen: () => invoke('voice:isFloatingOpen'),
+  onVoiceStatus: (cb) => on('voice:status', cb),
+  onVoiceWake: (cb) => on('voice:wake', cb),
+  onVoiceRecognized: (cb) => on('voice:recognized', cb),
+  voiceExecute: (payload) => invoke('voice:execute', payload),
+  onVoiceExecute: (cb) => on('voice:execute', cb)
 })

@@ -2,7 +2,7 @@
 /**
  * 主进程：窗口、自定义文件协议、音乐库、持久化、全局快捷键。
  */
-const { app, BrowserWindow, ipcMain, protocol, net, dialog, shell, globalShortcut, Tray, Menu, nativeImage, screen, clipboard } = require('electron')
+const { app, BrowserWindow, ipcMain, protocol, net, dialog, shell, globalShortcut, Tray, Menu, nativeImage, screen, clipboard, session } = require('electron')
 const path = require('path')
 const fs = require('fs')
 const fsp = require('fs/promises')
@@ -22,6 +22,9 @@ const MPVM = require('./mpv-manager')
 // v3.3.77（P2-9）：与联网版共用一份地址闸门（协议/私网/DNS 逐地址校验）
 const HTTPU = require('./http-util')
 const WATCHP = require('./watch-plan')   // v3.3.78：监视防抖与「只重扫变化子目录」的策略（纯函数）
+// v2.8.65：离线语音（master 本地版专用；模型全在本地，运行时零网络）
+const VOICE = require('./voice-engine')
+const VOICEW = require('./voice-window')
 
 const isDev = process.argv.includes('--dev')
 /** v3.3.29 后台守卫：测试/成品实测实例绝不显示窗口、绝不抢前台焦点。
@@ -180,6 +183,8 @@ let userData = null
 let quitting = false
 /** 正在进行的扫描 Promise；lib:list 要等它结束，避免渲染进程读到半成品曲库 */
 let activeScan = null
+/** v2.8.65：离线语音引擎（在 store 初始化后才实例化） */
+let voiceEngine = null
 
 
 
@@ -227,7 +232,9 @@ const DEFAULT_SETTINGS = {
   exclusiveOutput: false,      // 独占输出（v1.5）：true 时用 mpv + WASAPI exclusive
   audioDevice: '',             // 独占输出设备（v1.6）：mpv 的 --audio-device，'' = 系统默认
   powerAfterQueue: 'off',      // v2.1：整队播完后 off|shutdown|hibernate|quit
-  resumePos: {}                // 长音轨断点位置（v1.6）：{ trackId: 秒 }
+  resumePos: {},               // 长音轨断点位置（v1.6）：{ trackId: 秒 }
+  // v2.8.65：离线语音挂件。默认开；不想要可在挂件里一键关，常驻监听不会上传任何音频。
+  voice: { enabled: true, wakeEnabled: true, sensitivity: 3, floating: false }
 }
 
 // 迷你卡片默认尺寸 / 尺寸下限
@@ -1404,6 +1411,12 @@ function registerSettingsIpc() {
     const prevDirs = JSON.stringify(before.musicDirs || [])
     const prevWatch = before.watchFolders
     const next = store.patch({ settings: filtered }).settings
+    // v2.8.65：语音设置被外部 patch 改动时同步引擎/浮窗
+    if (filtered.voice && voiceEngine) {
+      voiceEngine.applySettings(next)
+      if (filtered.voice.floating === false) VOICEW.closeVoiceWindow()
+      if (filtered.voice.floating === true) VOICEW.createVoiceWindow(TEST_HIDDEN)
+    }
     const dirsChanged = JSON.stringify(next.musicDirs || []) !== prevDirs
     // 目录列表或监视开关变了 → 重新挂 watcher（v1.7）
     if (dirsChanged || next.watchFolders !== prevWatch) {
@@ -1838,7 +1851,9 @@ function registerWindowIpc() {
     node: process.versions.node,
     userData,
     // v2.8.42：渲染层据此把 <audio> 直接压静音（测试实例双保险，正常启动恒 false）
-    testMute: process.env.LX_TEST_MUTE === '1'
+    testMute: process.env.LX_TEST_MUTE === '1',
+    // v2.8.65：后台实测实例不采集麦克风
+    testHidden: TEST_HIDDEN()
   }))
 
 }
@@ -1884,6 +1899,58 @@ function registerDlyricIpc() {
     DLYW.replayDlyricState()
     return true
   })
+
+  /* ---- v2.8.65：离线语音（本地版专用） ---- */
+  ipcMain.on('voice:feed', (e, payload) => {
+    if (!voiceEngine || !payload) return
+    voiceEngine.feed(payload.samples, payload.sampleRate)
+  })
+  ipcMain.handle('voice:state', () => {
+    if (!voiceEngine) return { state: 'off', ready: false, enabled: false }
+    return {
+      state: voiceEngine.ready ? 'ready' : (voiceEngine.loading ? 'loading' : (voiceEngine.enabled ? 'loading' : 'off')),
+      ready: voiceEngine.ready,
+      enabled: voiceEngine.enabled,
+      wakeEnabled: voiceEngine.wakeEnabled,
+      sensitivity: voiceEngine.sensitivity,
+      floating: VOICEW.isVoiceWindowOpen(),
+      error: voiceEngine.error
+    }
+  })
+  ipcMain.handle('voice:clickTalk', () => {
+    if (!voiceEngine) return false
+    voiceEngine.clickTalk()
+    return true
+  })
+  // 浮窗只显示状态；真正的播放动作交给主窗口渲染层（它持有 player 实例）
+  ipcMain.handle('voice:execute', (e, payload) => {
+    sendToRenderer('voice:execute', payload)
+    return true
+  })
+  ipcMain.handle('voice:patch', (e, patch) => {
+    if (!voiceEngine || !store) return null
+    const clean = SCHEMA.sanitizeSettingsPatch(patch, DEFAULT_SETTINGS.voice)
+    const before = store.get().settings.voice || {}
+    const nextVoice = Object.assign({}, before, clean)
+    store.patch({ settings: { voice: nextVoice } })
+    voiceEngine.applySettings(store.get().settings)
+    if (nextVoice.floating !== before.floating) {
+      if (nextVoice.floating) VOICEW.createVoiceWindow(TEST_HIDDEN)
+      else VOICEW.closeVoiceWindow()
+    }
+    voiceEngine.status(voiceEngine.ready ? 'ready' : (voiceEngine.enabled ? 'loading' : 'off'))
+    return nextVoice
+  })
+  ipcMain.handle('voice:openFloating', () => {
+    VOICEW.createVoiceWindow(TEST_HIDDEN)
+    if (voiceEngine) voiceEngine.status('ready')
+    return VOICEW.isVoiceWindowOpen()
+  })
+  ipcMain.handle('voice:closeFloating', () => {
+    VOICEW.closeVoiceWindow()
+    return false
+  })
+  ipcMain.handle('voice:isFloatingOpen', () => VOICEW.isVoiceWindowOpen())
 
 }
 
@@ -2238,7 +2305,11 @@ logLine('stage: testHidden=' + TEST_HIDDEN() + ' raw=' + String(process.env.LX_T
 // 由那边弹出/聚焦窗口）。此时本进程必须直接退出，否则会开双实例（抢 mpv、抢缓存）。
 let gotLock = false
 try {
-  gotLock = app.requestSingleInstanceLock()
+  // 后台实测专用：某些沙箱/网络盘里 Chromium 建不了 SingletonLock（error 5/3），
+  // 但测试实例本来就该独立运行；只在 LX_TEST_HIDDEN 下放行，不影响正常单实例语义。
+  gotLock = (process.env.LX_TEST_HIDDEN === '1' && process.env.LX_TEST_NO_LOCK === '1')
+    ? true
+    : app.requestSingleInstanceLock()
 } catch (err) {
   // v2.8.9：锁 API 抛异常 ≠ 已有实例在跑。以前 gotLock 保持 false 直接退出，
   // 变成「永远启动不了」（data 目录被杀软锁定等便携环境常见）。fail-open 更安全
@@ -2333,6 +2404,18 @@ if (gotLock) cleanChromiumCache().catch(() => {})
       }
     }
 
+    // v2.8.65：离线语音引擎。模型延迟加载，不启用/加载失败都不影响播放器启动。
+    voiceEngine = new VOICE.VoiceEngine({
+      app,
+      log: logLine,
+      getSettings: () => store.get().settings,
+      emit: (channel, payload) => {
+        sendToRenderer(channel, payload)
+        VOICEW.sendToVoiceWindow(channel, payload)
+      }
+    })
+    voiceEngine.applySettings(store.get().settings)
+
     killOrphanMpv()
 
     library = new Library({
@@ -2381,6 +2464,16 @@ if (gotLock) cleanChromiumCache().catch(() => {})
 
     createWindow()
     createTray()
+    // v2.8.65：麦克风权限只放行 media，其余维持 Electron 原判据
+    try {
+      session.defaultSession.setPermissionRequestHandler((wc, permission, cb) => {
+        cb(permission === 'media')
+      })
+    } catch (err) { logLine('[voice] media 权限钩子注册失败: ' + err.message) }
+    // 上次开着桌面语音挂件 → 恢复（测试态只建不显示）
+    if (store.get().settings.voice && store.get().settings.voice.floating) {
+      VOICEW.createVoiceWindow(TEST_HIDDEN)
+    }
     startWatching()
     const failed = registerShortcuts()
     if (failed.length) console.warn('[shortcut] 注册失败:', failed.join(', '))
