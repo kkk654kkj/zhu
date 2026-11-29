@@ -181,7 +181,9 @@ class VoiceEngine {
           }
         }
         this.kws = new this.sherpa.KeywordSpotter(kwsCfg)
-        this.kwsStream = this.kws.createStream()
+        // v2.8.78 修复：这里原本只建一条流，多流错位要等第一次唤醒后才生效
+        //（rotateKws 才会建 KWS_STAGGERS 条）——首句唤醒等于白跑单流。
+        this.rotateKws()
         this.asr = await this.sherpa.OfflineRecognizer.createAsync(asrCfg)
         this.error = null
         this.ready = true

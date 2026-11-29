@@ -1137,6 +1137,9 @@ function main() {
       /this\.kwsStreams = streams/.test(engine71) &&
       /for \(const stream of lists\)/.test(engine71) &&
       /const FB_MIN_SPEECH_MS = 180/.test(engine71))
+    ok('v2.8.78：模型加载完就直接用多流（首句不白跑单流）',
+      /this\.kws = new this\.sherpa\.KeywordSpotter\(kwsCfg\)[\s\S]{0,300}?this\.rotateKws\(\)/.test(engine71) &&
+      !/this\.kwsStream = this\.kws\.createStream\(\)\n\s*this\.asr/.test(engine71))
     ok('v2.8.78：延迟优化（偷跑识别 / 四条错位流 / 端点 450ms / 块 2048）',
       /const SPECULATE_AT_MS = 250/.test(engine71) &&
       /async trySpeculate\(\) \{/.test(engine71) &&
