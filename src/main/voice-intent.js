@@ -87,6 +87,15 @@ function stripWake(text) {
   return s
 }
 
+/** 短句专用更宽的判断：整段只有两三个字时，出现这些同音字就算喊它（「猪」单说常被认成 主/住/祝/逐） */
+const WAKE_LOOSE = /猪|朱|珠|诸|竹|主|住|逐|祝|煮/
+
+function hasWakeLoose(text) {
+  const s = normalize(text)
+  if (!s || s.length > 4) return false
+  return WAKE_LOOSE.test(s)
+}
+
 /** 这句话里有没有喊它（给「整句识别兜底」判断用：不要求一定在开头，前 4 个字里出现即可） */
 function hasWakeWord(text) {
   const s = normalize(text)
@@ -279,4 +288,4 @@ function parseVoiceCommand(text) {
   return { action: 'unknown', raw }
 }
 
-module.exports = { parseVoiceCommand, normalize, stripWake, hasWakeWord, levenshtein, matchAction }
+module.exports = { parseVoiceCommand, normalize, stripWake, hasWakeWord, hasWakeLoose, levenshtein, matchAction }

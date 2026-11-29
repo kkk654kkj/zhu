@@ -11,7 +11,7 @@
  *  - 指令解析走 voice-intent.js（纯规则），不经过任何大模型。
  */
 const path = require('path')
-const { parseVoiceCommand, hasWakeWord } = require('./voice-intent')
+const { parseVoiceCommand, hasWakeWord, hasWakeLoose } = require('./voice-intent')
 const { VadTracker, SAMPLE_RATE } = require('./voice-vad')
 
 const CMD_WINDOW_MS = 6000
@@ -26,12 +26,14 @@ const WAKE_LOCKOUT_MS = 400
  * 所以空闲时另开一条「VAD 切句 → Paraformer 识别 → 看有没有喊它」的兜底：
  * KWS 漏了的「猪，下一首」，靠整句识别还能抓到。代价是每段人声多一次 ASR（约 100~200ms）。
  * 没喊它的一律静默丢弃（不弹「没听懂」），并且连续空转会自动降温拉长间隔。 */
-const FB_MIN_SPEECH_MS = 240
+const FB_MIN_SPEECH_MS = 300
 const FB_MAX_SPEECH_MS = 2800
 const FB_END_SILENCE_MS = 650
 const FB_PREROLL_SAMPLES = SAMPLE_RATE * 0.3
-const FB_MIN_GAP_MS = 1200
-const FB_MAX_GAP_MS = 6000
+const PRE_ROLL_SAMPLES = SAMPLE_RATE * 0.4
+// 两次兜底识别之间至少隔 0.7 秒。原先是「空转就翻倍降温」，实测反而把真正的那一句饿死了
+// （噪声小段先吃掉配额，2 秒后的「猪」直接被跳过），所以改回固定间隔。
+const FB_MIN_GAP_MS = 700
 
 function assetsDir(app) {
   if (app && app.isPackaged) {
@@ -75,6 +77,12 @@ class VoiceEngine {
     this.fbGap = FB_MIN_GAP_MS
     this.lastFallbackAt = 0
     this.asrChain = Promise.resolve()
+    this.fbPeak = 0
+    this.micStat = { sum: 0, n: 0, max: 0, at: 0 }
+    // v2.8.74：唤醒瞬间的前 0.4 秒音频。指令窗从这里起算，避免从词中间开始截，
+    // 真机日志里出现过「什么了好贝」这种把声母切掉后的乱码。
+    this.preRoll = []
+    this.preRollSamples = 0
     this.error = null
   }
 
@@ -221,7 +229,9 @@ class VoiceEngine {
     }
     if (!this.wakeEnabled) return
     const idleRms = this.vad.observeIdle(samples)
+    this.noteMic(idleRms)
     if (Date.now() - this.lastCommandAt < WAKE_LOCKOUT_MS) return
+    this.pushPreRoll(samples)
     let woke = false
     try {
       this.kwsStream.acceptWaveform({ sampleRate: Number(sampleRate) || SAMPLE_RATE, samples })
@@ -238,6 +248,33 @@ class VoiceEngine {
     }
     // KWS 没醒的时候走整句识别兜底（醒了就由指令窗接管，别重复识别同一句）
     if (!woke && this.mode === 'idle') this.trackFallback(samples, sampleRate, idleRms)
+  }
+
+  /* ---------------- 唤醒前预卷（v2.8.74） ---------------- */
+
+  pushPreRoll(samples) {
+    this.preRoll.push(samples)
+    this.preRollSamples += samples.length
+    while (this.preRollSamples > PRE_ROLL_SAMPLES && this.preRoll.length > 1) {
+      const d = this.preRoll.shift()
+      this.preRollSamples -= d.length
+    }
+  }
+
+  /* ---------------- 麦克风电平体检（v2.8.74，只写日志不改行为） ---------------- */
+
+  noteMic(rms) {
+    const st = this.micStat
+    st.sum += rms
+    st.n += 1
+    if (rms > st.max) st.max = rms
+    if (!st.at) st.at = Date.now()
+    if (Date.now() - st.at < 5000) return
+    const avg = st.sum / Math.max(1, st.n)
+    this.log('[voice] mic avg=' + avg.toFixed(4) + ' peak=' + st.max.toFixed(4) +
+      ' floor=' + this.vad.noiseFloor.toFixed(4) + ' thr=' + this.vad.threshold().toFixed(4) +
+      ' mode=' + this.mode)
+    st.sum = 0; st.n = 0; st.max = 0; st.at = Date.now()
   }
 
   /* ---------------- v2.8.73：整句识别兜底 ---------------- */
@@ -263,8 +300,10 @@ class VoiceEngine {
       const d = this.fbBuf.shift()
       this.fbBufSamples -= d.length
     }
+    if (rms > (this.fbPeak || 0)) this.fbPeak = rms
 
-    const thr = this.vad.threshold() * 1.2
+    // v2.8.74：阈值放宽到「噪声底 ×1.6」，太严会把小声说话的段整个跳过
+    const thr = Math.max(0.008, this.vad.noiseFloor * 1.6)
     if (rms >= thr) {
       if (!this.fbOn) {
         this.fbOn = true
@@ -272,12 +311,17 @@ class VoiceEngine {
         this.fbSpeechMs = dt
         this.fbSilenceMs = 0
         this.fbDrop = false
+        this.fbPeak = rms
         return
       }
       this.fbSeg.push(samples)
       this.fbSpeechMs += dt
       this.fbSilenceMs = 0
-      if (this.fbSpeechMs > FB_MAX_SPEECH_MS) this.fbDrop = true // 太长：不是「喊它+一句指令」，别再喂 ASR
+      // 太长（放歌 / 一直在说）：不再等静音，直接拿前 2.8 秒去识别，别整段丢掉
+      if (this.fbSpeechMs > FB_MAX_SPEECH_MS && !this.fbDrop) {
+        this.fbDrop = true
+        this.fireFallback(this.fbSeg, this.fbSpeechMs, this.fbPeak)
+      }
       return
     }
 
@@ -288,17 +332,23 @@ class VoiceEngine {
 
     const seg = this.fbSeg
     const speechMs = this.fbSpeechMs
+    const peak = this.fbPeak || 0
     const dropped = this.fbDrop
     this.resetFallback()
+    if (!dropped) this.fireFallback(seg, speechMs, peak)
+  }
 
-    if (dropped || speechMs < FB_MIN_SPEECH_MS) return
+  /** 一段话收口：先过闸门，再交给 ASR 判断有没有喊它 */
+  fireFallback(seg, speechMs, peak) {
+    this.log('[voice] seg ' + (speechMs / 1000).toFixed(2) + 's peak=' + (peak || 0).toFixed(3))
+    if (speechMs < FB_MIN_SPEECH_MS) return
     if (Date.now() - this.lastCommandAt < 900) return
     if (Date.now() - this.lastFallbackAt < this.fbGap) return
-    this.tryFallbackWake(seg)
+    this.tryFallbackWake(seg, speechMs)
   }
 
   /** KWS 漏了就用整句识别再看一眼：句子里喊了它才算，没喊就静默丢掉 */
-  async tryFallbackWake(chunks) {
+  async tryFallbackWake(chunks, speechMs = 0) {
     if (this.fbBusy || this.mode !== 'idle' || !this.ready || !this.asr) return
     this.fbBusy = true
     this.lastFallbackAt = Date.now()
@@ -307,11 +357,13 @@ class VoiceEngine {
       const text = await this.decodeSamples(merged)
       if (!text) return
       if (this.mode !== 'idle') return // 这期间 KWS 已经醒了，交给指令窗
-      if (!hasWakeWord(text)) {
-        // 连续空转就降温，避免放歌时每段人声都跑一次 ASR
-        this.fbGap = Math.min(FB_MAX_GAP_MS, Math.round(this.fbGap * 2))
+      // 短句（说话不到 1 秒）放宽：单说一个「猪」常被认成 主 / 住 / 祝，只看同音字
+      const loose = speechMs > 0 && speechMs <= 1000 && hasWakeLoose(text)
+      if (!hasWakeWord(text) && !loose) {
+        this.log('[voice] fb miss "' + text + '"')
         return
       }
+      this.log('[voice] fb hit "' + text + '"')
       this.fbGap = FB_MIN_GAP_MS
       const intent = parseVoiceCommand(text)
       this.log('[voice] fallback(' + text + ') → ' + intent.action)
@@ -375,8 +427,9 @@ class VoiceEngine {
   beginCommand(mode, ms = CMD_WINDOW_MS) {
     this.cancelCommand()
     this.mode = mode
-    this.cmdChunks = []
-    this.cmdSamples = 0
+    // 带上唤醒瞬间的前 0.4 秒：宁可多一段「猪」，也别从词中间开始截
+    this.cmdChunks = this.preRoll.slice()
+    this.cmdSamples = this.preRollSamples
     this.finishing = false
     this.vad.reset()
     this.resetFallback()

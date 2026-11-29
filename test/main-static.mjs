@@ -1106,12 +1106,20 @@ function main() {
       /this\.rotateKws\(\)[\s\S]{0,120}?this\.status\('ready'\)/.test(engine71) &&
       !/KWS_ROTATE_SAMPLES/.test(engine71) &&
       /WAKE_LOCKOUT_MS = 400/.test(engine71))
-    ok('v2.8.73：整句识别兜底接在 KWS 漏检之后（喊了猪没反应时靠 ASR 捞回来）',
-      /const { parseVoiceCommand, hasWakeWord } = require\('\.\/voice-intent'\)/.test(engine71) &&
+    ok('v2.8.73/2.8.74：整句识别兜底接在 KWS 漏检之后（喊了猪没反应时靠 ASR 捞回来）',
+      /const { parseVoiceCommand, hasWakeWord, hasWakeLoose } = require\('\.\/voice-intent'\)/.test(engine71) &&
       /if \(!woke && this\.mode === 'idle'\) this\.trackFallback\(samples, sampleRate, idleRms\)/.test(engine71) &&
-      /async tryFallbackWake\(chunks\)/.test(engine71) &&
-      /if \(!hasWakeWord\(text\)\) \{/.test(engine71) &&
+      /async tryFallbackWake\(chunks, speechMs = 0\)/.test(engine71) &&
+      /const loose = speechMs > 0 && speechMs <= 1000 && hasWakeLoose\(text\)/.test(engine71) &&
+      /if \(!hasWakeWord\(text\) && !loose\) \{/.test(engine71) &&
       /decodeSamples\(merged\)/.test(engine71))
+    ok('v2.8.74：兜底阈值放宽 + 长句截断 + 固定间隔 + 麦克风电平体检（给日志留证据）',
+      /Math\.max\(0\.008, this\.vad\.noiseFloor \* 1\.6\)/.test(engine71) &&
+      /this\.fireFallback\(this\.fbSeg, this\.fbSpeechMs, this\.fbPeak\)/.test(engine71) &&
+      /const FB_MIN_GAP_MS = 700/.test(engine71) &&
+      !/FB_MAX_GAP_MS/.test(engine71) &&
+      /noteMic\(rms\)/.test(engine71) &&
+      /\[voice\] mic avg=/.test(engine71))
     const fbRun = spawnSync(process.execPath, ['test/voice-fallback.mjs'], { cwd: ROOT, encoding: 'utf8' })
     ok('整句识别兜底运行时单测 voice-fallback（6 项：KWS 哑火也能唤醒 / 没喊它不执行）',
       fbRun.status === 0, (fbRun.stdout || '').trim().split('\n').slice(-1)[0])

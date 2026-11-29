@@ -65,11 +65,13 @@ if (!ready) { console.error('模型加载失败: ' + engine.error); process.exit
 engine.kws.getResult = () => ({})
 engine.kws.isReady = () => false
 
+// 兜底的间隔是按墙钟算的（真实场景音频与墙钟同步），所以这里按 ~1.6 倍速喂，
+// 否则「一秒内喂完 12 秒音频」会让间隔闸门误判
 async function feedFrom(startSec, arr) {
   const start = Math.floor(startSec * 16000)
   for (let i = start; i < arr.length; i += 1024) {
     engine.feed(arr.subarray(i, Math.min(i + 1024, arr.length)), 16000)
-    if (i % 10240 === 0) await sleep(2)
+    await sleep(40)
   }
   await sleep(900)   // 等兜底的 VAD 收句 + ASR 跑完
 }
