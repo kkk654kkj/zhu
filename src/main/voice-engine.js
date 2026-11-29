@@ -39,7 +39,7 @@ class VoiceEngine {
     this.loading = null
     this.enabled = false
     this.wakeEnabled = true
-    this.sensitivity = 3
+    this.sensitivity = 5
     this.mode = 'idle' // idle | wake | click
     this.cmdChunks = []
     this.cmdSamples = 0

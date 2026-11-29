@@ -234,7 +234,7 @@ const DEFAULT_SETTINGS = {
   powerAfterQueue: 'off',      // v2.1：整队播完后 off|shutdown|hibernate|quit
   resumePos: {},               // 长音轨断点位置（v1.6）：{ trackId: 秒 }
   // v2.8.65：离线语音挂件。默认开；不想要可在挂件里一键关，常驻监听不会上传任何音频。
-  voice: { enabled: true, wakeEnabled: true, sensitivity: 3, floating: false }
+  voice: { enabled: true, wakeEnabled: true, sensitivity: 5, floating: false }
 }
 
 // 迷你卡片默认尺寸 / 尺寸下限

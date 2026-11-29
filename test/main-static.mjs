@@ -1038,7 +1038,7 @@ function main() {
     const engine65 = tryRead65('src/main/voice-engine.js')
     const widget65 = tryRead65('src/renderer/js/voice-widget.js')
     ok('v2.8.65：语音设置白名单 + voice IPC 全链路接线',
-      /voice: \{ enabled: true, wakeEnabled: true, sensitivity: 3, floating: false \}/.test(mj65) &&
+      /voice: \{ enabled: true, wakeEnabled: true, sensitivity: 5, floating: false \}/.test(mj65) &&
       /ipcMain\.on\('voice:feed'/.test(mj65) &&
       /ipcMain\.handle\('voice:patch'/.test(mj65) &&
       /ipcMain\.handle\('voice:clickTalk'/.test(mj65) &&
@@ -1069,6 +1069,7 @@ function main() {
       modelFiles.every((f) => {
         try { return fs.statSync(path.join(ROOT, f)).size > 0 } catch { return false }
       }) &&
+      /@小猪小猪小猪/.test(tryRead65('src/assets/voice/kws/keywords.txt')) &&
       /@小猪小猪/.test(tryRead65('src/assets/voice/kws/keywords.txt')) &&
       /@猪/.test(tryRead65('src/assets/voice/kws/keywords.txt')))
   }
