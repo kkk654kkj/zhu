@@ -19,7 +19,9 @@
 #   --no-backup 跳过备份（仅限目标目录里本来就没有 app.asar）
 set -euo pipefail
 
-REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# v2.8.65：git-bash 的 pwd 给 /d/wb/...，node 会解释成 D:\d\wb\... → MODULE_NOT_FOUND。
+# 取 Windows 原生路径（pwd -W），非 MSYS 环境回退普通 pwd。
+REPO="$(cd "$(dirname "$0")/.." && (pwd -W 2>/dev/null || pwd))"
 ASAR=""
 DST=""
 VER=""
@@ -70,7 +72,7 @@ cp -f "$ASAR" "$OLD"
 echo "   $(stat -c %s "$OLD") bytes → $OLD"
 
 # v2.8.65：语音原生 addon / 模型在 app.asar.unpacked，必须同 asar 一起换装
-SRC_UNPACK="$(dirname "$ASAR")/app.asar.unpacked"
+SRC_UNPACK="${ASAR}.unpacked"
 if [ -d "$SRC_UNPACK" ]; then
   mkdir -p "$DST/resources/app.asar.unpacked"
   cp -rf "$SRC_UNPACK/." "$DST/resources/app.asar.unpacked/"
