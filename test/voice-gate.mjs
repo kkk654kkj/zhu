@@ -74,6 +74,15 @@ ok('尾部噪声同样被压', rmsOf(out, seg * 2) < rmsOf(wav, seg * 2) * 0.3,
   ok('整段过小不做闸门（不掐死人声）', o2 === quiet)
 }
 
+// v2.8.79：信噪比不够时不闸（真机 gate keep 只有 18~33%，人声被砍掉七成）
+{
+  const low = new Float32Array(SR)
+  engine.vad.noiseFloor = 0.006
+  for (let i = 0; i < SR; i++) low[i] = 0.02 * Math.sin(2 * Math.PI * 200 * i / SR)
+  ok('信噪比不足时闸门直接跳过（返回原数组）', engine.applyGate(low) === low)
+  engine.vad.noiseFloor = 0.012
+}
+
 ok('空输入不炸', engine.applyGate(new Float32Array(0)).length === 0)
 ok('null 不炸', engine.applyGate(null) === null)
 

@@ -1114,7 +1114,7 @@ function main() {
       /if \(!hasWakeWord\(text\) && !loose\) \{/.test(engine71) &&
       /decodeSamples\(merged\)/.test(engine71))
     ok('v2.8.74：兜底阈值放宽 + 长句截断 + 固定间隔 + 麦克风电平体检（给日志留证据）',
-      /Math\.max\(0\.008, this\.vad\.noiseFloor \* 1\.6\)/.test(engine71) &&
+      /Math\.max\(0\.006, this\.vad\.noiseFloor \* 1\.25\)/.test(engine71) &&
       /this\.fireFallback\(this\.fbSeg, this\.fbSpeechMs, this\.fbPeak\)/.test(engine71) &&
       /const FB_MIN_GAP_MS = 600/.test(engine71) &&
       !/FB_MAX_GAP_MS/.test(engine71) &&
@@ -1124,7 +1124,7 @@ function main() {
       /samples = this\.applyGain\(samples\)/.test(engine71) &&
       /updateGain\(samples\) \{/.test(engine71) &&
       /const AGC_TARGET = 0\.12/.test(engine71) &&
-      /const AGC_MAX = 6/.test(engine71) &&
+      /const AGC_MAX = 12/.test(engine71) &&
       /out\[i\] = v > 1 \? 1 : \(v < -1 \? -1 : v\)/.test(engine71) &&
       /' gain=' \+ this\.gain\.toFixed\(2\)/.test(engine71))
     ok('v2.8.76：指令窗噪声闸门（喊完猪之后只留人声，杂音压掉）',
@@ -1148,6 +1148,14 @@ function main() {
       /new VadTracker\(\{ endSilenceMs: 450 \}\)/.test(engine71) &&
       /const FB_END_SILENCE_MS = 400/.test(engine71) &&
       /createScriptProcessor\(2048, 1, 1\)/.test(read('src/renderer/js/voice-widget.js')))
+    ok('v2.8.79：AGC 上限 12 + 峰值守卫 / 闸门信噪比守卫 / 兜底阈值 1.25×底噪',
+      /const AGC_MAX = 12/.test(engine71) &&
+      /AGC_PEAK_CEIL/.test(engine71) &&
+      /if \(peak < Math\.max\(0\.06, floor \* 4\)\)/.test(engine71) &&
+      /this\.vad\.noiseFloor \* 1\.25/.test(engine71))
+    const lowSnr = spawnSync(process.execPath, ['test/voice-lowsnr.mjs'], { cwd: ROOT, encoding: 'utf8' })
+    ok('低信噪比回归 voice-lowsnr（峰值 0.018 + 底噪 0.006 也要唤醒）',
+      lowSnr.status === 0, (lowSnr.stdout || '').trim().split('\n').slice(-1)[0])
     const latRun = spawnSync(process.execPath, ['test/voice-latency.mjs'], { cwd: ROOT, encoding: 'utf8' })
     ok('延迟回归 voice-latency（说完 400ms 内执行，两条路径都要）',
       latRun.status === 0, (latRun.stdout || '').trim().split('\n').slice(-1)[0])

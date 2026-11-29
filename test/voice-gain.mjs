@@ -66,7 +66,7 @@ async function runAt(k) {
     if (i % 10240 === 0) await sleep(2)
   }
   await sleep(1000)
-  return { events, gain: engine.gain }
+  return { events, gain: engine.gain, peak: engine.gainPeak || 0 }
 }
 
 // ① 正常音量：不该被明显增益
@@ -75,6 +75,7 @@ async function runAt(k) {
   ok('正常音量唤醒 + 识别', r.events.includes('wake') && r.events.includes('rec:next'),
     r.events.join(',') + ' gain=' + r.gain.toFixed(2))
   ok('正常音量不被动增益（≤1.2）', r.gain <= 1.2, 'gain=' + r.gain.toFixed(2))
+ok('正常音量输出峰值不被抬爆', r.gain * r.peak <= 0.96, '输出峰值≈' + (r.gain * r.peak).toFixed(3))
 }
 
 // ② 小声（×0.3）：仍要认出
@@ -90,7 +91,9 @@ async function runAt(k) {
   const r = await runAt(0.05)
   ok('极小（×0.05）也能唤醒 + 识别', r.events.includes('wake') && r.events.includes('rec:next'),
     r.events.join(',') + ' gain=' + r.gain.toFixed(2))
-  ok('增益不超过 ×6', r.gain <= 6.001, 'gain=' + r.gain.toFixed(2))
+  ok('增益不超过 ×12（v2.8.79 上限从 6 提到 12）', r.gain <= 12.001, 'gain=' + r.gain.toFixed(2))
+ok('抬升后输出峰值不逼近满幅（峰值守卫）', r.gain * r.peak <= 0.96,
+  '输出峰值≈' + (r.gain * r.peak).toFixed(3))
 }
 
 // ④ 限幅：把满幅方波喂进去，输出不能超过 ±1

@@ -41,7 +41,9 @@ const KWS_STAGGERS = [0, 120, 240, 360]
  * 这里按「最近一段时间的最大音量」把信号抬到约 0.12 的目标电平，只在确实小的时候抬，
  * 抬升上限 ×6，慢速平滑（避免忽大忽小），并且抬完做硬限幅防破音。 */
 const AGC_TARGET = 0.12
-const AGC_MAX = 6
+const AGC_MAX = 12
+// 抬升后峰值不许超过这个（留 5% 余量给后面的限幅）
+const AGC_PEAK_CEIL = 0.95
 const AGC_MIN_LEVEL = 0.008
 const AGC_DECAY = 0.99
 // 两次兜底识别之间至少隔 0.7 秒。原先是「空转就翻倍降温」，实测反而把真正的那一句饿死了
@@ -307,7 +309,16 @@ class VoiceEngine {
     // 慢衰减地跟住「最近最大的那点音量」
     this.gainLevel = Math.max(rms, this.gainLevel * AGC_DECAY)
     const level = Math.max(this.gainLevel, AGC_MIN_LEVEL)
-    const target = Math.min(AGC_MAX, Math.max(1, AGC_TARGET / level))
+    let target = Math.min(AGC_MAX, Math.max(1, AGC_TARGET / level))
+    // 真机上见过原始峰值只有 0.018 的麦（gain 已经顶满 6 还是听不清），
+    // 上限提到 12，但用「最近峰值」兜住，抬完不许接近满幅。
+    let peak = 0
+    for (let i = 0; i < samples.length; i++) {
+      const a = samples[i] < 0 ? -samples[i] : samples[i]
+      if (a > peak) peak = a
+    }
+    this.gainPeak = Math.max(peak, (this.gainPeak || 0) * AGC_DECAY)
+    if (this.gainPeak > 0.001) target = Math.min(target, AGC_PEAK_CEIL / this.gainPeak)
     // 平滑：升得快一点（约 4 块到位），降得慢（避免背景一响就掉增益）
     const k = target > this.gain ? 0.25 : 0.05
     this.gain += (target - this.gain) * k
@@ -371,7 +382,7 @@ class VoiceEngine {
     if (rms > (this.fbPeak || 0)) this.fbPeak = rms
 
     // v2.8.74：阈值放宽到「噪声底 ×1.6」，太严会把小声说话的段整个跳过
-    const thr = Math.max(0.008, this.vad.noiseFloor * 1.6)
+    const thr = Math.max(0.006, this.vad.noiseFloor * 1.25)
     if (rms >= thr) {
       if (!this.fbOn) {
         this.fbOn = true
@@ -495,7 +506,14 @@ class VoiceEngine {
       const a = wav[i] < 0 ? -wav[i] : wav[i]
       if (a > peak) peak = a
     }
-    const thr = Math.max(0.01, this.vad.noiseFloor * 1.2, peak * 0.08)
+    // v2.8.79：信噪比不够时不闸。真机日志里 gate keep=18%~33%，等于把人声砍掉七成，
+    // 识别当然全是「唱一首 / thank you」这种。
+    const floor = this.vad.noiseFloor || 0.006
+    if (peak < Math.max(0.06, floor * 4)) {
+      this.log('[voice] gate skip snr peak=' + peak.toFixed(3) + ' floor=' + floor.toFixed(3))
+      return wav
+    }
+    const thr = Math.max(0.01, floor * 1.2, peak * 0.12)
     const out = new Float32Array(wav.length)
     let kept = 0
     for (let s = 0; s < wav.length; s += FR) {
