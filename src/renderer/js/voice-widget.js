@@ -5,7 +5,9 @@
   var api = window.api
   if (!api || !api.voiceState) return
 
-  var isMain = !!window.LxVoiceController
+  // 延迟判定：LxVoiceController 在 app.js 的 boot() 里异步创建，脚本加载时往往还不存在。
+  // v2.8.66 真机复现：widget 初始化时 isMain=false，导致识别成功但从不执行指令。
+  function isMain() { return !!window.LxVoiceController }
   var $ = function (id) { return document.getElementById(id) }
   var orb = $('voiceOrb')
   var bubble = $('voiceBubble')
@@ -52,7 +54,7 @@
   }
 
   function startMic() {
-    if (!isMain || micStream || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return
+    if (!isMain() || micStream || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return
     // 测试实例（LX_TEST_MUTE/LX_TEST_HIDDEN）不碰麦克风，避免占用用户设备
     if (api.appInfo) {
       api.appInfo().then(function (info) {
@@ -191,7 +193,7 @@
       orb.classList.remove('listening')
       if (!p) return
       say(p.text ? '听到：' + p.text : '没听清，再说一次')
-      if (isMain && p.intent) execute(p.intent)
+      if (isMain() && p.intent) execute(p.intent)
     })
 
     api.voiceState().then(function (s) {
@@ -200,6 +202,15 @@
       syncPanel()
       if (s.enabled && s.ready) startMic()
     }).catch(function () {})
+
+    // boot() 建 player 是异步的；挂件脚本可能早于 LxVoiceController 就绪。
+    // 轮询到它出现再采麦克风，避免「点了说话但一直没声音」。
+    var waitController = setInterval(function () {
+      if (isMain() && state.enabled && state.ready) {
+        startMic()
+        clearInterval(waitController)
+      }
+    }, 400)
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init)

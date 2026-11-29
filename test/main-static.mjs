@@ -1050,6 +1050,10 @@ function main() {
       /window\.LxVoiceController = \{/.test(app65) &&
       /voiceDock|voiceOrb/.test(widget65) &&
       /createVoiceWindow/.test(mj65))
+    ok('v2.8.67：主窗口判定延迟到执行时，避免 boot 竞态吞指令',
+      /function isMain\(\) \{ return !!window\.LxVoiceController \}/.test(widget65) &&
+      /if \(isMain\(\) && p\.intent\) execute\(p\.intent\)/.test(widget65) &&
+      /var waitController = setInterval/.test(widget65))
     ok('v2.8.65：原生 addon 与 ONNX 模型走 asar unpack',
       /--unpack "\*\.\{node,dll\}"/.test(stage65) &&
       /--unpack-dir "src\/assets\/voice"/.test(stage65) &&
