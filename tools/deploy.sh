@@ -69,6 +69,16 @@ mkdir -p "$DST/resources"
 cp -f "$ASAR" "$OLD"
 echo "   $(stat -c %s "$OLD") bytes → $OLD"
 
+# v2.8.65：语音原生 addon / 模型在 app.asar.unpacked，必须同 asar 一起换装
+SRC_UNPACK="$(dirname "$ASAR")/app.asar.unpacked"
+if [ -d "$SRC_UNPACK" ]; then
+  mkdir -p "$DST/resources/app.asar.unpacked"
+  cp -rf "$SRC_UNPACK/." "$DST/resources/app.asar.unpacked/"
+  echo "   unpacked 资源已同步: $DST/resources/app.asar.unpacked"
+else
+  echo "   新 asar 无 unpacked 资源（非语音版，跳过）"
+fi
+
 echo "== 3) check-dist（版本必须与 --version 一致） =="
 node "$REPO/tools/check-dist.mjs" "$DST" "$VER"
 

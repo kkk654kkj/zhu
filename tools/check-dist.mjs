@@ -16,6 +16,8 @@ const exeNames = ['猪专属播放器.exe', '猪专属播放器联网版.exe']
 const must = ['resources/app.asar', 'engine/mpv.exe', '启动播放器.vbs', 'icon.ico']
 const soft = ['data/settings.json', '使用说明.txt']
 
+// v2.8.65：bad 原先在 hasExe 之后声明，缺 exe 时 TDZ 直接崩，体检反而没结论
+let bad = 0
 const hasExe = exeNames.some((n) => {
   try { return fs.statSync(path.join(dir, n)).size > 0 } catch { return false }
 })
@@ -24,7 +26,6 @@ if (!hasExe) bad++
 
 const MAX_ASAR_JSON = 64 * 1024 * 1024   // 损坏的 asar 头可能给出巨量长度，必须封顶再 Buffer.alloc
 
-let bad = 0
 for (const f of must) {
   let ok = false
   try { ok = fs.statSync(path.join(dir, f)).size > 0 } catch { ok = false }
@@ -34,6 +35,13 @@ for (const f of must) {
 for (const f of soft) {
   const ok = fs.existsSync(path.join(dir, f))
   console.log((ok ? '· ' : '· ') + f + (ok ? '' : '（可选，缺失）'))
+}
+// v2.8.65：语音版必须把模型与原生 addon 放在 app.asar.unpacked
+const voiceModel = path.join(dir, 'resources/app.asar.unpacked/src/assets/voice/asr/model.int8.onnx')
+if (fs.existsSync(voiceModel)) {
+  console.log('✓ 离线语音模型（app.asar.unpacked）')
+} else {
+  console.log('· 离线语音模型（未随此版本分发）')
 }
 
 // 从 app.asar 里读真实版本号，避免「换装换了个旧包」这种低级事故

@@ -1026,6 +1026,49 @@ function main() {
       /Esc 可中断/.test(eq72))
   }
 
+  // ===== v2.8.65 离线语音挂件（master 本地版专用；旧代码全红） =====
+  {
+    const tryRead65 = (f) => { try { return read(f) } catch { return '' } }
+    const mj65 = tryRead65('src/main/main.js')
+    const pre65 = tryRead65('src/main/preload.js')
+    const html65 = tryRead65('src/renderer/index.html')
+    const app65 = tryRead65('src/renderer/js/app.js')
+    const stage65 = tryRead65('tools/stage-asar.sh')
+    const deploy65 = tryRead65('tools/deploy.sh')
+    const engine65 = tryRead65('src/main/voice-engine.js')
+    const widget65 = tryRead65('src/renderer/js/voice-widget.js')
+    ok('v2.8.65：语音设置白名单 + voice IPC 全链路接线',
+      /voice: \{ enabled: true, wakeEnabled: true, sensitivity: 3, floating: false \}/.test(mj65) &&
+      /ipcMain\.on\('voice:feed'/.test(mj65) &&
+      /ipcMain\.handle\('voice:patch'/.test(mj65) &&
+      /ipcMain\.handle\('voice:clickTalk'/.test(mj65) &&
+      /voiceFeed: \(samples, sampleRate\)/.test(pre65) &&
+      /onVoiceRecognized: \(cb\)/.test(pre65))
+    ok('v2.8.65：挂件主界面内嵌 + 桌面浮窗 + 播放动作桥',
+      /id="voiceDock"/.test(html65) &&
+      /js\/voice-widget\.js/.test(html65) &&
+      /window\.LxVoiceController = \{/.test(app65) &&
+      /voiceDock|voiceOrb/.test(widget65) &&
+      /createVoiceWindow/.test(mj65))
+    ok('v2.8.65：原生 addon 与 ONNX 模型走 asar unpack',
+      /--unpack "\*\.\{node,dll\}"/.test(stage65) &&
+      /--unpack-dir "src\/assets\/voice"/.test(stage65) &&
+      /app\.asar\.unpacked/.test(deploy65) &&
+      /app\.asar\.unpacked/.test(engine65))
+    const modelFiles = [
+      'src/assets/voice/kws/keywords.txt',
+      'src/assets/voice/kws/tokens.txt',
+      'src/assets/voice/asr/model.int8.onnx',
+      'src/assets/voice/asr/tokens.txt'
+    ]
+    ok('v2.8.65：离线模型与自定义唤醒词文件齐备',
+      modelFiles.every((f) => {
+        try { return fs.statSync(path.join(ROOT, f)).size > 0 } catch { return false }
+      }) &&
+      /@小猪小猪/.test(tryRead65('src/assets/voice/kws/keywords.txt')) &&
+      /@猪/.test(tryRead65('src/assets/voice/kws/keywords.txt')))
+  }
+
   console.log('\n' + (fail ? `${fail} 项失败 / ${pass} 项通过` : `全部通过（${pass} 项）`))
   process.exit(fail ? 1 : 0)
 }
