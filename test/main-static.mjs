@@ -1085,6 +1085,7 @@ function main() {
     const player71 = read('src/renderer/js/player.js')
     const app71 = read('src/renderer/js/app.js')
     const engine71 = read('src/main/voice-engine.js')
+    const css71 = read('src/renderer/css/voice-widget.css')
     const widget71 = read('src/renderer/js/voice-widget.js')
     const kw71 = read('src/assets/voice/kws/keywords.txt')
     ok('v2.8.71：prev 支持 force，语音「上一首」绕开「超过 3 秒回本曲」',
@@ -1148,6 +1149,22 @@ function main() {
       /new VadTracker\(\{ endSilenceMs: 450 \}\)/.test(engine71) &&
       /const FB_END_SILENCE_MS = 400/.test(engine71) &&
       /createScriptProcessor\(2048, 1, 1\)/.test(read('src/renderer/js/voice-widget.js')))
+    ok('v2.8.81：语音小球换成 7k7k 小猫 + 点击/拖动动效',
+      /class="voice-face"/.test(read('src/renderer/index.html')) &&
+      /class="voice-face"/.test(read('src/renderer/voice-widget.html')) &&
+      read('src/renderer/index.html').indexOf('class="voice-face"') < read('src/renderer/index.html').indexOf('voice-ring') &&
+      /@keyframes voice-pop/.test(css71) &&
+      /@keyframes voice-breathe/.test(css71) &&
+      /@keyframes voice-drag-wobble/.test(css71) &&
+      /\.voice-orb\.is-pressed/.test(css71) &&
+      /\.voice-orb\.is-dragging/.test(css71))
+    ok('v2.8.81：浮窗拖动走 IPC（按下小球即可拖，松手不当点击）',
+      /ipcMain\.handle\('voice:moveFloat'/.test(read('src/main/main.js')) &&
+      /voiceMoveFloat: \(dx, dy\) => invoke\('voice:moveFloat', dx, dy\)/.test(read('src/main/preload.js')) &&
+      /function moveVoiceWindow\(dx, dy\)/.test(read('src/main/voice-window.js')) &&
+      /orb\.addEventListener\('pointerdown'/.test(widget71) &&
+      /api\.voiceMoveFloat\(dx, dy\)/.test(widget71) &&
+      /suppressClick = true/.test(widget71))
     ok('v2.8.80：语音点歌走主进程拼音打分（同音错字也能中），文件名先清洗',
       /function findSong\(tracks, query, limit = 3\)/.test(read('src/main/library.js')) &&
       /ipcMain\.handle\('lib:find'/.test(read('src/main/main.js')) &&

@@ -190,7 +190,54 @@
     showVersion()
     if (dock) dock.hidden = false
 
+    // ---- v2.8.81：按下压扁、松手回弹；浮窗里按住小球可以直接拖动 ----
+    var isFloat = document.documentElement.classList.contains('voice-float')
+    var dragState = null
+    var suppressClick = false
+
+    orb.addEventListener('pointerdown', function (e) {
+      if (e && e.button !== 0) return
+      orb.classList.add('is-pressed')
+      orb.classList.remove('is-pop')
+      if (!isFloat) return
+      dragState = { x: e.screenX, y: e.screenY, moved: 0 }
+      try { orb.setPointerCapture(e.pointerId) } catch (_) {}
+    })
+
+    orb.addEventListener('pointermove', function (e) {
+      if (!dragState) return
+      var dx = e.screenX - dragState.x
+      var dy = e.screenY - dragState.y
+      if (!dx && !dy) return
+      dragState.moved += Math.abs(dx) + Math.abs(dy)
+      dragState.x = e.screenX
+      dragState.y = e.screenY
+      if (dragState.moved > 4 && !orb.classList.contains('is-dragging')) {
+        orb.classList.add('is-dragging')
+        orb.classList.remove('is-pressed')
+      }
+      if (orb.classList.contains('is-dragging')) api.voiceMoveFloat(dx, dy).catch(function () {})
+    })
+
+    function endPress(e) {
+      var dragged = orb.classList.contains('is-dragging')
+      orb.classList.remove('is-pressed')
+      orb.classList.remove('is-dragging')
+      dragState = null
+      if (e) { try { orb.releasePointerCapture(e.pointerId) } catch (_) {} }
+      if (dragged) {
+        suppressClick = true // 拖完不要当点击（否则会误触发「在听」）
+        return
+      }
+      orb.classList.add('is-pop')
+      setTimeout(function () { orb.classList.remove('is-pop') }, 460)
+    }
+
+    orb.addEventListener('pointerup', function (e) { endPress(e) })
+    orb.addEventListener('pointercancel', function (e) { endPress(e) })
+
     orb.addEventListener('click', function () {
+      if (suppressClick) { suppressClick = false; return }
       if (panel) panel.hidden = true
       api.voiceClickTalk().catch(function () {})
       say('在听，请说指令…', 8000)

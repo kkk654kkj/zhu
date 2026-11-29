@@ -1946,6 +1946,12 @@ function registerDlyricIpc() {
     voiceEngine.status(voiceEngine.ready ? 'ready' : (voiceEngine.enabled ? 'loading' : 'off'))
     return nextVoice
   })
+  // v2.8.81：浮窗拖动（渲染层按着小球拖，把位移量送上来）
+  ipcMain.handle('voice:moveFloat', (event, dx, dy) => {
+    if (!VOICEW.isVoiceWindowOpen()) return false
+    return VOICEW.moveVoiceWindow(Number(dx) || 0, Number(dy) || 0)
+  })
+
   ipcMain.handle('voice:openFloating', () => {
     VOICEW.createVoiceWindow(TEST_HIDDEN)
     if (voiceEngine) voiceEngine.status('ready')

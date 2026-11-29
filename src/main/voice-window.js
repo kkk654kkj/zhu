@@ -66,8 +66,25 @@ function sendToVoiceWindow(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload)
 }
 
+/**
+ * v2.8.81：按位移量挪浮窗（渲染层按下小球拖动时调用）。
+ * 不用 -webkit-app-region: drag —— 那样拿不到拖动事件，也就没法给「拖动中」的视觉反馈。
+ * @param {number} dx
+ * @param {number} dy
+ */
+function moveVoiceWindow(dx, dy) {
+  if (!win || win.isDestroyed()) return false
+  const [x, y] = win.getPosition()
+  const area = screen.getDisplayNearestPoint({ x, y }).workArea
+  const nx = Math.min(area.x + area.width - 40, Math.max(area.x - win.getBounds().width + 40, x + Math.round(dx)))
+  const ny = Math.min(area.y + area.height - 40, Math.max(area.y - win.getBounds().height + 40, y + Math.round(dy)))
+  win.setPosition(nx, ny)
+  return true
+}
+
 module.exports = {
   createVoiceWindow,
+  moveVoiceWindow,
   closeVoiceWindow,
   isVoiceWindowOpen,
   sendToVoiceWindow

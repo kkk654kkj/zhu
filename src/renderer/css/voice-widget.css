@@ -30,19 +30,84 @@
   position: relative;
   width: 56px;
   height: 56px;
+  padding: 0;
   border-radius: 50%;
   border: 1px solid var(--voice-line);
-  background: radial-gradient(circle at 35% 30%, #ff9aa8, var(--voice-accent) 62%, #b83245);
+  /* v2.8.81：底色改成「玻璃罩」，让 7k7k 小猫透出来；原来是粉底 + 白字「猪」 */
+  background: radial-gradient(circle at 35% 28%, rgba(255, 255, 255, .18), rgba(0, 0, 0, .32) 72%);
   color: #fff;
   font-size: 21px;
   font-weight: 700;
   cursor: pointer;
+  overflow: visible;
   box-shadow: 0 8px 24px rgba(0, 0, 0, .35);
   transition: transform .15s ease, filter .15s ease;
 }
 .voice-orb:hover { transform: translateY(-2px); filter: brightness(1.08); }
 .voice-orb:active { transform: scale(.96); }
 .voice-orb.error { filter: grayscale(.8); }
+/* ===== v2.8.81 小球里的小猫：待机呼吸 / 悬停抬头 / 按下压扁 / 松手回弹 / 拖动摇晃 ===== */
+.voice-face {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+  pointer-events: none;
+  -webkit-user-drag: none;
+  user-select: none;
+  filter: drop-shadow(0 4px 8px rgba(0, 0, 0, .35));
+  transform-origin: 50% 85%;
+  transition: transform .18s cubic-bezier(.34, 1.56, .64, 1), filter .18s ease;
+  animation: voice-breathe 3.8s ease-in-out infinite;
+}
+@keyframes voice-breathe {
+  0%, 100% { transform: translateY(0) scale(1); }
+  50% { transform: translateY(-2px) scale(1.035); }
+}
+.voice-orb:hover .voice-face {
+  animation-play-state: paused;
+  transform: translateY(-3px) scale(1.07);
+}
+/* 按下：压扁一点（横向略宽、纵向略矮），像被手指按下去 */
+.voice-orb.is-pressed .voice-face,
+.voice-orb:active .voice-face {
+  animation: none;
+  transform: translateY(1px) scale(1.06, .9);
+  filter: brightness(1.15) drop-shadow(0 2px 4px rgba(0, 0, 0, .45));
+}
+/* 松手：回弹一下 */
+.voice-orb.is-pop .voice-face {
+  animation: voice-pop .42s cubic-bezier(.34, 1.56, .64, 1);
+}
+@keyframes voice-pop {
+  0% { transform: translateY(1px) scale(1.06, .9); }
+  45% { transform: translateY(-4px) scale(.94, 1.08); }
+  75% { transform: translateY(0) scale(1.03, .98); }
+  100% { transform: translateY(0) scale(1); }
+}
+/* 拖动：拎起来歪一下，阴影加深 */
+.voice-orb.is-dragging .voice-face {
+  animation: voice-drag-wobble .9s ease-in-out infinite;
+  filter: drop-shadow(0 14px 22px rgba(0, 0, 0, .5));
+}
+.voice-orb.is-dragging { cursor: grabbing; }
+@keyframes voice-drag-wobble {
+  0%, 100% { transform: scale(1.12) rotate(-7deg) translateY(-3px); }
+  50% { transform: scale(1.12) rotate(7deg) translateY(-6px); }
+}
+/* 正在听：跟着点头 */
+.voice-orb.listening .voice-face {
+  animation: voice-nod .9s ease-in-out infinite;
+}
+@keyframes voice-nod {
+  0%, 100% { transform: translateY(0) scale(1); }
+  50% { transform: translateY(-3px) scale(1.04); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .voice-face { animation: none !important; }
+}
+
 .voice-ring {
   position: absolute;
   inset: -5px;

@@ -212,6 +212,8 @@ contextBridge.exposeInMainWorld('api', {
   voiceClickTalk: () => invoke('voice:clickTalk'),
   voicePatch: (patch) => invoke('voice:patch', patch),
   voiceOpenFloating: () => invoke('voice:openFloating'),
+  // v2.8.81：拖动浮窗（相对位移）
+  voiceMoveFloat: (dx, dy) => invoke('voice:moveFloat', dx, dy),
   voiceCloseFloating: () => invoke('voice:closeFloating'),
   voiceIsFloatingOpen: () => invoke('voice:isFloatingOpen'),
   onVoiceStatus: (cb) => on('voice:status', cb),
