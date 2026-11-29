@@ -163,8 +163,15 @@
       case 'favorite': c.favorite(); label = '已收藏'; break
       case 'unfavorite': c.unfavorite(); label = '已取消收藏'; break
       case 'playSong': {
-        var ok = c.playSong(intent.query)
-        label = ok ? '正在播放：' + intent.query : '本地曲库没找到：' + intent.query
+        // v2.8.80：主进程按拼音找歌，是异步的
+        var r = c.playSong(intent.query)
+        if (r && typeof r.then === 'function') {
+          r.then(function (ok) {
+            say(ok ? '正在播放：' + intent.query : '本地曲库没找到：' + intent.query)
+          }).catch(function () { say('点歌失败') })
+          return
+        }
+        label = r ? '正在播放：' + intent.query : '本地曲库没找到：' + intent.query
         break
       }
       case 'voiceOff': patch('enabled', false); label = '语音已关闭'; break

@@ -169,12 +169,31 @@ async function createAudioEngine(settings) {
     seek: (sec) => { player.seek((audio.currentTime || 0) + sec) },
     favorite: () => { if (typeof toggleFavoriteCurrent === 'function') toggleFavoriteCurrent() },
     unfavorite: () => { if (typeof toggleFavoriteCurrent === 'function') toggleFavoriteCurrent() },
-    playSong: (q) => {
-      const query = String(q || '').trim().toLowerCase()
-      if (!query) return false
+    /**
+     * 语音点歌（v2.8.80）。
+     * 旧版是「标题 includes 查询」，ASR 出个同音错字就整句找不到 —— 准确率低的主因。
+     * 现在交给主进程用拼音打分（`lib:find`）：同音不同字、少一个字、带「来一首/吧」都能中。
+     * 返回 Promise<boolean>，挂件那边按 Promise 处理。
+     */
+    playSong: async (q) => {
+      const raw = String(q || '').trim()
+      if (!raw) return false
       const list = state.tracks || []
-      let idx = list.findIndex((t) => String(t.title || t.fileName || '').toLowerCase().includes(query))
-      if (idx < 0) idx = list.findIndex((t) => String(t.artist || '').toLowerCase().includes(query))
+      if (!list.length) return false
+      let hit = null
+      try {
+        const found = await window.api.findSong(raw)
+        if (Array.isArray(found) && found.length) hit = found[0]
+      } catch { /* 主进程没就绪就退回本地粗匹配 */ }
+      let idx = hit ? list.findIndex((t) => t.id === hit.id) : -1
+      if (idx < 0) {
+        // 兜底：本地粗匹配（去掉语气词后按标题/文件名/歌手逐字比）
+        const query = raw.toLowerCase().replace(/[吧啊呀哦呢嘛啦呗咯~～\s]/g, '')
+        if (query) {
+          idx = list.findIndex((t) => String(t.title || t.fileName || '').toLowerCase().includes(query))
+          if (idx < 0) idx = list.findIndex((t) => String(t.artist || '').toLowerCase().includes(query))
+        }
+      }
       if (idx < 0) return false
       player.setQueue(list, idx, true)
       return true

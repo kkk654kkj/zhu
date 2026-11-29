@@ -1148,6 +1148,20 @@ function main() {
       /new VadTracker\(\{ endSilenceMs: 450 \}\)/.test(engine71) &&
       /const FB_END_SILENCE_MS = 400/.test(engine71) &&
       /createScriptProcessor\(2048, 1, 1\)/.test(read('src/renderer/js/voice-widget.js')))
+    ok('v2.8.80：语音点歌走主进程拼音打分（同音错字也能中），文件名先清洗',
+      /function findSong\(tracks, query, limit = 3\)/.test(read('src/main/library.js')) &&
+      /ipcMain\.handle\('lib:find'/.test(read('src/main/main.js')) &&
+      /findSong: \(q\) => invoke\('lib:find', q\)/.test(read('src/main/preload.js')) &&
+      /playSong: async \(q\) =>/.test(read('src/renderer/js/app.js')) &&
+      /function cleanFileBase\(name\)/.test(read('src/main/library.js')))
+    const songRun = spawnSync(process.execPath, ['test/song-find.mjs'], { cwd: ROOT, encoding: 'utf8' })
+    ok('点歌匹配单测 song-find（25 项：同音 / 拼音 / 首字母 / 文件名清洗）',
+      songRun.status === 0, (songRun.stdout || '').trim().split('\n').slice(-1)[0])
+    ok('v2.8.80：图标换成 7k7k 精灵物语那张（各尺寸都从 ICO 抽出）',
+      fs.existsSync(path.join(ROOT, 'src/assets/icon.png')) &&
+      fs.statSync(path.join(ROOT, 'src/assets/icon-256.png')).size === 140933 &&
+      fs.statSync(path.join(ROOT, 'src/assets/icon-48.png')).size === 6269 &&
+      fs.statSync(path.join(ROOT, 'src/assets/icon-16.png')).size === 1160)
     ok('v2.8.79：AGC 上限 12 + 峰值守卫 / 闸门信噪比守卫 / 兜底阈值 1.25×底噪',
       /const AGC_MAX = 12/.test(engine71) &&
       /AGC_PEAK_CEIL/.test(engine71) &&

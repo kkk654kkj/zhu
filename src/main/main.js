@@ -1324,6 +1324,11 @@ function registerIpc() {
 function registerLibraryIpc() {
   // —— 音乐库 ——
   // 扫库期间 lib:list 必须等待扫描结束，否则渲染进程会读到半成品列表
+  // v2.8.80：语音点歌。在库里按「拼音 + 错字容忍」找最像的几条（见 library.findSong）
+  ipcMain.handle('lib:find', async (event, query) => {
+    try { return library.findSong(String(query || ''), 3) } catch { return [] }
+  })
+
   ipcMain.handle('lib:list', async () => {
     if (activeScan) {
       try { await activeScan } catch { /* 扫描失败也用现有数据 */ }

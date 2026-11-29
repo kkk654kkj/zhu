@@ -415,13 +415,35 @@ function normName(s) {
 }
 
 /**
+ * 文件名清洗（v2.8.80）：
+ *   · 去掉音轨号（`01.` `03 -` `[04]`）、去掉 `[320k]`/`(无损)`/`[HQ]` 这类格式噪音；
+ *   · 把各种破折号（– — － ― −）统一成 '-'。
+ * 真机曲库里「01. 晴天 - 周杰伦」「夜曲 - 周杰伦 [320K]」都不少见，
+ * 不洗的话音轨号会跑到歌名里、格式标记会跑到歌手名里。
+ */
+const FORMAT_JUNK_RE = /[\[(（【]\s*(?:\d{2,3}\s*k|320k|128k|192k|flac|ape|wav|dsd|hq|sq|mp3|m4a|aac|无损|高音质|高清|母带|试听|完整版)\s*[\])）】]/gi
+
+function cleanFileBase(name) {
+  let s = String(name || '')
+  s = s.replace(FORMAT_JUNK_RE, ' ')
+  s = s.replace(/[–—－―−]/g, '-')
+  s = s.replace(/\s+/g, ' ').trim()
+  // 前导音轨号：`01.` `07、` `04:` / `03 - ` / `[04] `（后面必须还有内容才剥）
+  s = s.replace(/^\s*\d{1,3}\s*[.、,，:：]\s*/, '')
+  s = s.replace(/^\s*\d{1,3}\s*[-_]\s+(?=\S)/, '')
+  s = s.replace(/^\s*[\[【(（]\d{1,3}[\]】)）]\s*/, '')
+  return s.trim()
+}
+
+/**
  * 从文件名拆「A - B」。只认 ' - '（两侧带空格），无空格单连字符交给
  * resolveNameSegments 用 LRC 的 [ar:] 佐证后再决定，避免拆坏歌名。
  */
 function splitFileNameSegments(nameBase) {
-  const idx = nameBase.lastIndexOf(' - ')
+  const base = cleanFileBase(nameBase)
+  const idx = base.lastIndexOf(' - ')
   if (idx > 0) {
-    return [nameBase.slice(0, idx).trim(), nameBase.slice(idx + 3).trim()]
+    return [base.slice(0, idx).trim(), base.slice(idx + 3).trim()]
   }
   return [nameBase.trim(), null]
 }
@@ -431,13 +453,14 @@ function splitFileNameSegments(nameBase) {
  * 返回 { title, artist }（可能为 null，交给上层兜底）。
  */
 function resolveNameSegments(nameBase, lrcMeta) {
-  let [a, b] = splitFileNameSegments(nameBase)
+  const base = cleanFileBase(nameBase)
+  let [a, b] = splitFileNameSegments(base)
   // 无 ' - ' 时，用 LRC 的 [ar:] 佐证「歌手-歌名」这种紧凑写法
   if (!b) {
-    const idx = nameBase.lastIndexOf('-')
-    if (idx > 0 && idx < nameBase.length - 1) {
-      const x = nameBase.slice(0, idx).trim()
-      const y = nameBase.slice(idx + 1).trim()
+    const idx = base.lastIndexOf('-')
+    if (idx > 0 && idx < base.length - 1) {
+      const x = base.slice(0, idx).trim()
+      const y = base.slice(idx + 1).trim()
       if (x && y && lrcMeta && lrcMeta.ar) {
         if (normName(x) === normName(lrcMeta.ar) && normName(x) !== normName(y)) {
           a = x
@@ -634,6 +657,112 @@ async function mapLimit(items, limit, fn) {
   })
   await Promise.all(workers)
   return results
+}
+
+/**
+ * 语音点歌：把识别出来的句子对到曲库里（v2.8.80）。
+ *
+ * 为什么不用渲染层的 includes：ASR 出来的中文常带错字（「稻香」→「道想」），逐字比对必死。
+ * 这里把查询也转成拼音，跟扫描时存好的 `py`/`pyf` 比 —— 同音不同字照样能中，
+ * 这是「说歌名点歌」准不准的关键。打分从高到低：同名 > 前缀 > 包含 > 全拼相等 > 拼音包含 >
+ * 首字母 > 歌手 > 歌手拼音 > 编辑距离 1。
+ */
+
+/** 去掉语气词与「来一首」这类前缀，留着会污染匹配 */
+function normalizeSongQuery(q) {
+  let s = String(q || '').toLowerCase().trim()
+  s = s.replace(/^(我想听|我要听|给我放|帮忙放|来一首|来首|点歌|放一下|放首|播放)/, '')
+  s = s.replace(/[吧啊呀哦呢嘛啦呗咯~～!！。，,、?？\s]/g, '')
+  // 《稻香》→稻香、「晴天」→晴天：括号与引号一律去掉
+  s = s.replace(/[《》「」『』（）()【】\[\]"'“”‘’]/g, '')
+  s = s.replace(/(这首歌|那首歌|这首|那首|歌曲|的歌曲)$/, '')
+  s = s.replace(/^的+/, '')
+  return s
+}
+
+function pyOf(text) {
+  try {
+    const arr = pinyin(String(text || ''), { toneType: 'none', type: 'array' })
+    return { py: arr.join('').toLowerCase(), pyf: arr.map((x) => (x ? x[0] : '')).join('').toLowerCase() }
+  } catch {
+    const s = String(text || '').toLowerCase()
+    return { py: s, pyf: s }
+  }
+}
+
+const normForSong = (s) => String(s || '').toLowerCase().replace(/[\s'"“”‘’《》（）()【】\[\]]/g, '')
+
+/**
+ * 给单首曲目打分，0 表示不匹配。
+ * @returns {number}
+ */
+function songScore(track, q, qpy) {
+  const title = normForSong(track.title || track.fileName)
+  const artist = normForSong(track.artist)
+  const pyParts = String(track.py || '').split(' ')
+  const pyfParts = String(track.pyf || '').split(' ')
+  const tpy = pyParts[0] || ''
+  const tpyf = pyfParts[0] || ''
+  const apy = pyParts[1] || ''
+  const apyf = pyfParts[1] || ''
+
+  if (!title) return 0
+  if (title === q) return 100
+  if (title.startsWith(q)) return 94 - Math.min(6, title.length - q.length)
+  if (title.includes(q)) return 88 - Math.min(6, title.length - q.length)
+  if (qpy.py && tpy && tpy === qpy.py) return 90
+  if (qpy.py && tpy && qpy.py.length >= 2 && tpy.includes(qpy.py)) return 84
+  // 英文/混排时扫描存下来的 py 是「按空格分段」的（如 "leona lewis"），
+  // 查询去掉空格后要能对上整串；只在 ≥4 个字母时启用，免得两个字母乱串
+  if (qpy.py.length >= 4) {
+    const flat = String(track.py || '').replace(/\s+/g, '')
+    if (flat.includes(qpy.py)) return 82
+  }
+  // 首字母只认「前缀」且至少 3 个字母：以前用 includes，搜「稻香(dx)」会把
+  // 「断了的弦(dldx)」也算上，2 个字母的缩写误伤面太大。
+  if (qpy.pyf.length >= 3 && tpyf && tpyf.startsWith(qpy.pyf)) return 76
+  if (artist && artist === q) return 74
+  if (artist && artist.includes(q)) return 70
+  if (qpy.py && apy && qpy.py.length >= 2 && apy === qpy.py) return 68
+  if (qpy.py && apy && qpy.py.length >= 2 && apy.includes(qpy.py)) return 66
+  if (qpy.pyf.length >= 3 && apyf && apyf.startsWith(qpy.pyf)) return 72
+  if (q.length >= 2 && levenshtein1(title, q)) return 60
+  return 0
+}
+
+/** 只判「差一个字」，不做完整距离计算 */
+function levenshtein1(a, b) {
+  const la = a.length, lb = b.length
+  if (Math.abs(la - lb) > 1) return false
+  let i = 0, j = 0, diff = 0
+  while (i < la && j < lb) {
+    if (a[i] === b[j]) { i++; j++; continue }
+    if (++diff > 1) return false
+    if (la > lb) i++
+    else if (lb > la) j++
+    else { i++; j++ }
+  }
+  return diff + (la - i) + (lb - j) <= 1
+}
+
+/**
+ * 在曲库里找最像「这首歌」的几条（按分数降序）。
+ * @param {Array} tracks
+ * @param {string} query 语音识别出来的原始句子
+ * @param {number} limit
+ * @returns {Array<{id:string,title:string,artist:string,score:number}>}
+ */
+function findSong(tracks, query, limit = 3) {
+  const q = normalizeSongQuery(query)
+  if (!q || !Array.isArray(tracks) || !tracks.length) return []
+  const qpy = pyOf(q)
+  const out = []
+  for (const t of tracks) {
+    const score = songScore(t, q, qpy)
+    if (score > 0) out.push({ id: t.id, title: t.title, artist: t.artist, score })
+  }
+  out.sort((a, b) => b.score - a.score || String(a.title).length - String(b.title).length)
+  return out.slice(0, limit)
 }
 
 class Library {
@@ -881,6 +1010,11 @@ class Library {
 
   list() {
     return Array.from(this.tracks.values())
+  }
+
+  /** 语音点歌用：在整库里找最像的几条（拼音 + 错字容忍） */
+  findSong(query, limit = 3) {
+    return findSong(this.list(), query, limit)
   }
 
   get(id) {
@@ -1135,5 +1269,5 @@ class Library {
 
 module.exports = {
   Library, fileId, AUDIO_EXT, MIME_BY_EXT, resolveCoverPath, COVER_EMBEDDED, readEmbeddedLyric,
-  __test: { splitFileNameSegments, resolveNameSegments, normName, readLrcMeta, parseTrack }
+  __test: { splitFileNameSegments, resolveNameSegments, normName, cleanFileBase, readLrcMeta, parseTrack, findSong, normalizeSongQuery, songScore }
 }

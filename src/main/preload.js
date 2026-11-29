@@ -31,6 +31,8 @@ const on = (channel, cb) => {
 contextBridge.exposeInMainWorld('api', {
   // 音乐库
   listTracks: () => invoke('lib:list'),
+  // v2.8.80：语音点歌（主进程里有 pinyin-pro，查询也转拼音比，同音错字也能中）
+  findSong: (q) => invoke('lib:find', q),
   scan: (dirs) => invoke('lib:scan', dirs),
   onScanProgress: (cb) => on('lib:scan-progress', cb),
   /** 扫描结束（含主进程启动时的自动建库）通知 */
