@@ -39,6 +39,7 @@ const HOMOPHONES = [
   // 上下曲
   [/上一瘦|上一受|上一手|上一收|上一守|上一寿|上一搜/g, '上一首'],
   [/下一瘦|下一受|下一手|下一收|下一守|下一寿|下一搜/g, '下一首'],
+  [/上衣|上移|上义|上亿/g, '上一'],
   [/上一取|上一区|上一趋/g, '上一曲'],
   [/下一取|下一区|下一趋/g, '下一曲'],
   // 播放 / 暂停 / 停止
@@ -166,6 +167,27 @@ const ACTIONS = [
   }
 ]
 
+/**
+ * 多个候选打平时怎么选：
+ *  - 只有 next / prev 打平（「想一首」「唱一首」这种）：看句子里有没有「上」——
+ *    上一首 / 下一首 的差别就在这一个字上，ASR 一般不会把「下」认成「上」。
+ *  - 其他打平（真的分不清）：返回 null，宁可不动。
+ */
+function pickCandidate(cands, text) {
+  if (!cands || !cands.length) return null
+  let best = null
+  for (const c of cands) {
+    if (!best || c.d < best.d || (c.d === best.d && (c.len || 0) > (best.len || 0))) best = c
+  }
+  const tied = cands.filter((c) => c.d === best.d)
+  const actions = new Set(tied.map((c) => c.action))
+  if (actions.size === 1) return best
+  if (actions.size === 2 && actions.has('next') && actions.has('prev')) {
+    return { action: /上/.test(text) ? 'prev' : 'next', how: best.how }
+  }
+  return null
+}
+
 /** 去掉句尾语气词，便于「暂停吧 / 下一首啊」也能近似命中 */
 function trimTail(s) {
   return String(s).replace(/[吧啊呀哦呢嘛啦呗咯]+$/, '').replace(/[了的]+$/, '')
@@ -213,18 +235,55 @@ function matchAction(body) {
   if (best) return best
 
   // ② 近似：整句与候选词编辑距离 ≤1（「下一受吧」「继续播」「切个」这类差一个字的）
-  let near = null
+  const cands = []
   for (const a of ACTIONS) {
     for (const w of a.fuzzy) {
       const d = levenshtein(s, w)
-      if (d > 1) continue
-      if (near && d === near.d && near.action !== a.action) return { action: 'unknown', how: 'ambiguous' }
-      if (!near || d < near.d || (d === near.d && w.length > (near.len || 0))) {
-        near = { action: a.action, how: 'fuzzy', d, len: w.length }
+      if (d <= 1) cands.push({ action: a.action, how: 'fuzzy', d, len: w.length })
+    }
+  }
+  const picked = pickCandidate(cands, s)
+  return picked ? { action: picked.action, how: picked.how } : null
+}
+
+/**
+ * 「只认指令词」：在一整句里滑窗找最像命令的那一段，其余的词全当杂音。
+ * 例：`嗯那个下一首吧` → next；`不好意思切歌` → next；`我特奥特特特奥特具` → null。
+ * 只容忍 1 个字的差；长句（>8 字）里要求窗口至少 3 个字，避免被 2 个字的巧合糊到。
+ * @returns {{action:string, how:string, win:string}|null}
+ */
+function matchActionInText(s) {
+  if (!s) return null
+  const allow2 = s.length <= 8
+  let best = null
+  const maxLen = Math.min(6, s.length)
+  for (let len = 2; len <= maxLen; len++) {
+    if (len === 2 && !allow2) continue
+    for (let i = 0; i + len <= s.length; i++) {
+      const win = s.slice(i, i + len)
+      for (const a of ACTIONS) {
+        for (const w of a.fuzzy) {
+          if (Math.abs(w.length - win.length) > 1) continue
+          const d = levenshtein(win, w)
+          if (d > 1) continue
+          const score = d * 10 + (s.length - win.length)
+          if (!best || score < best.score) {
+            best = { action: a.action, how: 'window', score, win, len: w.length, cands: [{ action: a.action, how: 'window', d: score }] }
+          } else if (score === best.score) {
+            best.cands.push({ action: a.action, how: 'window', d: score })
+            if (best.action !== a.action) best.tied = true
+          }
+        }
       }
     }
   }
-  return near ? { action: near.action, how: near.how } : null
+  if (!best) return null
+  if (best.tied) {
+    const picked = pickCandidate(best.cands || [], s)
+    if (!picked) return null
+    return { action: picked.action, how: picked.how, win: best.win }
+  }
+  return { action: best.action, how: best.how, win: best.win }
 }
 
 /**
@@ -238,10 +297,13 @@ function parseVoiceCommand(text) {
   if (!body) return { action: 'empty', raw }
 
   // 否定优先：「不要暂停 / 别切歌 / 不静音」不当成正向指令
-  if (/^(不要|别|不用|不)/.test(body)) {
-    if (/暂停|停/.test(body)) return { action: 'play', raw }
-    if (/静音|声音/.test(body)) return { action: 'unmute', raw }
-    return { action: 'unknown', raw }
+  const neg = body.match(/^(不要|别|不用|不想|不)/)
+  if (neg) {
+    // 只看「否定词后面紧跟的那几个字」：「别切歌」是禁止，「不好意思切歌」是真指令
+    const rest = body.slice(neg[1].length)
+    if (/^(暂停|停)/.test(rest)) return { action: 'play', raw }
+    if (/^(静音|声音)/.test(rest)) return { action: 'unmute', raw }
+    if (/^(切|换|跳|上一|下一|继续|播放)/.test(rest)) return { action: 'unknown', raw }
   }
 
   if (/(取消静音|解除静音|恢复声音)/.test(body)) return { action: 'unmute', raw }
@@ -281,11 +343,13 @@ function parseVoiceCommand(text) {
   }
   if (/^(关闭语音|退出语音|语音关)$/.test(body)) return { action: 'voiceOff', raw }
 
-  // 高频动作：词表 + 近似（含「差一个字」）
+  // 高频动作：先整句词表 + 近似，再退到「句子里找命令词」（其余词当杂音）
   const hit = matchAction(body)
   if (hit) return { action: hit.action, raw, how: hit.how }
+  const windowHit = matchActionInText(body)
+  if (windowHit) return { action: windowHit.action, raw, how: windowHit.how, win: windowHit.win }
 
   return { action: 'unknown', raw }
 }
 
-module.exports = { parseVoiceCommand, normalize, stripWake, hasWakeWord, hasWakeLoose, levenshtein, matchAction }
+module.exports = { parseVoiceCommand, normalize, stripWake, hasWakeWord, hasWakeLoose, levenshtein, matchAction, matchActionInText }

@@ -62,7 +62,20 @@ const cases = [
   ['猪，暂停播放', 'pause'],
   ['猪，下一首吧', 'next'],
   ['猪，继续播发', 'play'],
-  ['猪，暂停昂', 'pause']
+  ['猪，暂停昂', 'pause'],
+  // v2.8.76：句子里只认指令词，其余当杂音（真机日志里的乱码必须一律判不出）
+  ['猪，嗯那个下一首吧', 'next'],
+  ['猪不好意思切歌', 'next'],
+  ['猪想一首', 'next'],
+  ['猪唱一首', 'next'],
+  ['猪上衣绳子', 'prev'],
+  ['猪你们的我我们的们的永间', 'unknown'],
+  ['猪我特奥特特特奥特具', 'unknown'],
+  ['猪什么了好贝', 'unknown'],
+  ['猪不好意思啊不需谢谢谢的好好意的好好好意思谢的谢谢谢谢', 'unknown'],
+  ['猪别切歌', 'unknown'],
+  ['猪不要暂停', 'play'],
+  ['猪不要静音', 'unmute']
 ]
 for (const [text, action] of cases) {
   assert.equal(parseVoiceCommand(text).action, action, text)

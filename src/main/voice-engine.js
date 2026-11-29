@@ -434,6 +434,38 @@ class VoiceEngine {
     return merged
   }
 
+  /**
+   * v2.8.76：指令窗降噪闸门——把明显低于人声的帧压掉（音乐残留 / 底噪 / 键盘声），
+   * 只留「喊了猪之后那几句」里的人声，识别就别再被杂音带跑。
+   * 压得太狠（超过 85% 都被压）时整段原样返回，宁可吵也别把小声说话的人掐死。
+   */
+  applyGate(wav) {
+    if (!wav || !wav.length) return wav
+    const FR = 320 // 20ms @ 16k
+    let peak = 0
+    for (let i = 0; i < wav.length; i++) {
+      const a = wav[i] < 0 ? -wav[i] : wav[i]
+      if (a > peak) peak = a
+    }
+    const thr = Math.max(0.01, this.vad.noiseFloor * 1.2, peak * 0.08)
+    const out = new Float32Array(wav.length)
+    let kept = 0
+    for (let s = 0; s < wav.length; s += FR) {
+      const end = Math.min(s + FR, wav.length)
+      let sum = 0
+      for (let i = s; i < end; i++) sum += wav[i] * wav[i]
+      const rms = Math.sqrt(sum / Math.max(1, end - s))
+      const on = rms >= thr
+      if (on) kept += end - s
+      const g = on ? 1 : 0.15
+      for (let i = s; i < end; i++) out[i] = wav[i] * g
+    }
+    const ratio = kept / wav.length
+    if (ratio < 0.15) return wav
+    this.log('[voice] gate keep=' + Math.round(ratio * 100) + '%')
+    return out
+  }
+
   /** 串行跑 ASR：兜底与指令窗共用同一条识别器，别并发 */
   decodeSamples(samples) {
     const run = this.asrChain.then(async () => {
@@ -528,8 +560,8 @@ class VoiceEngine {
       return
     }
     try {
-      // 走串行队列：兜底与指令窗共用同一个识别器
-      const merged = this.mergeChunks(chunks)
+      // 走串行队列：兜底与指令窗共用同一个识别器；识别前先过噪声闸门
+      const merged = this.applyGate(this.mergeChunks(chunks))
       const text = await this.decodeSamples(merged)
       const intent = parseVoiceCommand(text)
       this.log('[voice] ' + mode + ' → ' + JSON.stringify(text))

@@ -1127,6 +1127,14 @@ function main() {
       /const AGC_MAX = 6/.test(engine71) &&
       /out\[i\] = v > 1 \? 1 : \(v < -1 \? -1 : v\)/.test(engine71) &&
       /' gain=' \+ this\.gain\.toFixed\(2\)/.test(engine71))
+    ok('v2.8.76：指令窗噪声闸门（喊完猪之后只留人声，杂音压掉）',
+      /applyGate\(wav\) \{/.test(engine71) &&
+      /const merged = this\.applyGate\(this\.mergeChunks\(chunks\)\)/.test(engine71) &&
+      /\[voice\] gate keep=/.test(engine71) &&
+      /case 'unknown': label = '没听清，再说一次'/.test(read('src/renderer/js/voice-widget.js')))
+    const gateRun = spawnSync(process.execPath, ['test/voice-gate.mjs'], { cwd: ROOT, encoding: 'utf8' })
+    ok('噪声闸门运行时单测 voice-gate（6 项：噪声压到 15% / 人声原样 / 太轻不闸）',
+      gateRun.status === 0, (gateRun.stdout || '').trim().split('\n').slice(-1)[0])
     const gainRun = spawnSync(process.execPath, ['test/voice-gain.mjs'], { cwd: ROOT, encoding: 'utf8' })
     ok('软件增益运行时单测 voice-gain（7 项：×0.05 也要能唤醒 / 不破音 / 上限 ×6）',
       gainRun.status === 0, (gainRun.stdout || '').trim().split('\n').slice(-1)[0])

@@ -168,7 +168,8 @@
       case 'voiceOff': patch('enabled', false); label = '语音已关闭'; break
       case 'empty': label = '没听清，再说一次'; break
       case 'error': label = '识别失败'; break
-      case 'unknown': label = '没听懂「' + String(intent.raw || '') + '」，试试说「切歌」'; break
+      // v2.8.76：没匹配到指令词就当杂音——不把识别到的乱码念回来
+      case 'unknown': label = '没听清，再说一次'; break
       default: return
     }
     say(label)
