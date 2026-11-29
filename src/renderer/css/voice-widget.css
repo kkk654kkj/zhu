@@ -31,7 +31,8 @@
   width: 56px;
   height: 56px;
   padding: 0;
-  border-radius: 50%;
+  /* v2.8.82：圆形会切掉插画四角（精灵物语这只耳朵尖就没了），改圆角方形 */
+  border-radius: 30%;
   border: 1px solid var(--voice-line);
   /* v2.8.81：底色改成「玻璃罩」，让 7k7k 小猫透出来；原来是粉底 + 白字「猪」 */
   background: radial-gradient(circle at 35% 28%, rgba(255, 255, 255, .18), rgba(0, 0, 0, .32) 72%);
@@ -51,7 +52,7 @@
   display: block;
   width: 100%;
   height: 100%;
-  border-radius: 50%;
+  border-radius: 30%;
   object-fit: cover;
   pointer-events: none;
   -webkit-user-drag: none;
@@ -111,7 +112,7 @@
 .voice-ring {
   position: absolute;
   inset: -5px;
-  border-radius: 50%;
+  border-radius: 34%;
   border: 2px solid var(--voice-accent);
   opacity: 0;
   pointer-events: none;
