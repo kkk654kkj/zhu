@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html class="voice-float">
+<head>
+  <meta charset="utf-8">
+  <title>语音挂件</title>
+  <link rel="stylesheet" href="css/voice-widget.css">
+</head>
+<body class="voice-float">
+  <div class="voice-dock">
+    <button class="voice-orb" id="voiceOrb" title="点击说话" aria-label="点击说话">
+      <span>猪</span><span class="voice-ring"></span>
+    </button>
+    <div class="voice-bubble" id="voiceBubble" hidden>点我说话</div>
+    <div class="voice-panel" id="voicePanel" hidden>
+      <div class="voice-panel-head">本地语音<button id="voicePanelClose" aria-label="收起">×</button></div>
+      <label><input type="checkbox" id="voiceEnabled"> 启用语音</label>
+      <label><input type="checkbox" id="voiceWake"> 常驻唤醒</label>
+      <label><input type="checkbox" id="voiceFloating"> 桌面悬浮</label>
+      <label>灵敏度 <input type="range" id="voiceSensitivity" min="1" max="5" step="1"></label>
+      <div class="voice-tip">完全离线 · 不上传音频</div>
+      <button id="voiceFloatClose" style="color:var(--voice-muted);margin-top:6px">收起浮窗</button>
+    </div>
+  </div>
+  <script src="js/voice-widget.js"></script>
+</body>
+</html>

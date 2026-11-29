@@ -6,6 +6,7 @@
 <title>猪专属播放器</title>
 <link rel="stylesheet" href="css/app.css" />
 <link rel="stylesheet" href="css/queue-tools.css" />
+<link rel="stylesheet" href="css/voice-widget.css" />
 </head>
 <body>
 
@@ -496,6 +497,22 @@
 <!-- 轻提示 -->
 <div id="toast" class="toast" hidden></div>
 
+<!-- v2.8.65 离线语音挂件（主界面内嵌；点击说话 / 右键设置） -->
+<div class="voice-dock" id="voiceDock" hidden>
+  <button class="voice-orb" id="voiceOrb" title="点击说话；右键设置" aria-label="语音助手，点击说话">
+    <span>猪</span><span class="voice-ring"></span>
+  </button>
+  <div class="voice-bubble" id="voiceBubble" hidden>点我说话</div>
+  <div class="voice-panel" id="voicePanel" hidden>
+    <div class="voice-panel-head">本地语音<button id="voicePanelClose" aria-label="收起设置">×</button></div>
+    <label><input type="checkbox" id="voiceEnabled"> 启用语音</label>
+    <label><input type="checkbox" id="voiceWake"> 常驻唤醒「小猪小猪 / 猪」</label>
+    <label><input type="checkbox" id="voiceFloating"> 桌面悬浮挂件</label>
+    <label>灵敏度 <input type="range" id="voiceSensitivity" min="1" max="5" step="1"></label>
+    <div class="voice-tip">完全离线 · 音频不出本机</div>
+  </div>
+</div>
+
 <script src="js/util.js"></script>
 <!-- v2.8.40：虚拟滚动内核必须先于 ui.js（ui.js 反过来依赖 createVList / TABLE_ROW_H） -->
 <script src="js/vlist.js"></script>
@@ -527,5 +544,6 @@
 <script src="js/fullscreen.js"></script>
 <script src="js/uix.js"></script>
 <script src="js/queue-tools.js"></script>
+<script src="js/voice-widget.js"></script>
 </body>
 </html>

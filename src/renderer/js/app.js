@@ -136,6 +136,50 @@ async function createAudioEngine(settings) {
     fadeMs: exclusiveOK ? 0 : (settings.fadeMs ?? 350)
   })
 
+  // v2.8.65：把播放动作暴露给离线语音挂件。只给动作，不把 player 实例整个泄漏出去。
+  window.LxVoiceController = {
+    next: () => player.next(),
+    prev: () => player.prev(),
+    toggle: () => {
+      if (!player.current && state.visible.length) player.setQueue(state.visible, 0, true)
+      else player.toggle()
+    },
+    play: () => {
+      if (!player.current && state.visible.length) player.setQueue(state.visible, 0, true)
+      else player.play()
+    },
+    pause: () => player.pause(),
+    stop: () => player.stop(),
+    volume: (v) => {
+      player.setMuted(false)
+      player.setVolume(Math.min(1, Math.max(0, v)))
+      UI.setVolume(player.volume, player.muted)
+    },
+    volumeStep: (delta) => {
+      const v = Math.min(1, Math.max(0, (player.volume || 0) + delta))
+      player.setMuted(false)
+      player.setVolume(v)
+      UI.setVolume(player.volume, player.muted)
+    },
+    mute: () => { player.setMuted(true); UI.setVolume(player.volume, true) },
+    unmute: () => { player.setMuted(false); UI.setVolume(player.volume, false) },
+    mode: (m) => { player.setMode(m); saveSettings({ playMode: m }) },
+    seek: (sec) => { player.seek((audio.currentTime || 0) + sec) },
+    favorite: () => { if (typeof toggleFavoriteCurrent === 'function') toggleFavoriteCurrent() },
+    unfavorite: () => { if (typeof toggleFavoriteCurrent === 'function') toggleFavoriteCurrent() },
+    playSong: (q) => {
+      const query = String(q || '').trim().toLowerCase()
+      if (!query) return false
+      const list = state.tracks || []
+      let idx = list.findIndex((t) => String(t.title || t.fileName || '').toLowerCase().includes(query))
+      if (idx < 0) idx = list.findIndex((t) => String(t.artist || '').toLowerCase().includes(query))
+      if (idx < 0) return false
+      player.setQueue(list, idx, true)
+      return true
+    },
+    voiceOff: () => window.api.voicePatch({ enabled: false })
+  }
+
   UI.initEq()
   if (exclusiveOK) {
     // 独占模式下 EQ / 音量均衡 / 频谱全部禁用：任何软件处理都会破坏位完美

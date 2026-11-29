@@ -1,0 +1,207 @@
+/* v2.8.65 离线语音挂件：主界面内嵌 + 桌面悬浮共用一份逻辑。
+ * 只在主窗口采集麦克风；浮窗只显示状态与识别结果，避免两路抢占设备。 */
+;(function () {
+  'use strict'
+  var api = window.api
+  if (!api || !api.voiceState) return
+
+  var isMain = !!window.LxVoiceController
+  var $ = function (id) { return document.getElementById(id) }
+  var orb = $('voiceOrb')
+  var bubble = $('voiceBubble')
+  var panel = $('voicePanel')
+  var dock = $('voiceDock') || document.querySelector('.voice-dock')
+  var micStream = null
+  var audioCtx = null
+  var processor = null
+  var bubbleTimer = null
+  var sensTimer = null
+  var state = { enabled: false, wakeEnabled: true, sensitivity: 3, floating: false, ready: false }
+
+  function say(text, ms) {
+    if (!bubble) return
+    bubble.textContent = String(text || '')
+    bubble.hidden = false
+    clearTimeout(bubbleTimer)
+    bubbleTimer = setTimeout(function () { bubble.hidden = true }, ms || 2800)
+  }
+
+  /** ScriptProcessor 给的是设备采样率，离线模型要 16kHz 单声道 */
+  function downsample(input, srcRate) {
+    if (!input || !input.length) return new Float32Array(0)
+    var rate = Number(srcRate) || 16000
+    if (rate === 16000) return new Float32Array(input)
+    var ratio = rate / 16000
+    var len = Math.floor(input.length / ratio)
+    var out = new Float32Array(len)
+    for (var i = 0; i < len; i++) {
+      var sum = 0
+      for (var j = 0; j < ratio; j++) sum += input[Math.floor(i * ratio + j)] || 0
+      out[i] = sum / ratio
+    }
+    return out
+  }
+
+  function stopMic() {
+    try { if (processor) { processor.disconnect(); processor.onaudioprocess = null } } catch (_) {}
+    try { if (micStream) micStream.getTracks().forEach(function (t) { t.stop() }) } catch (_) {}
+    try { if (audioCtx) audioCtx.close() } catch (_) {}
+    processor = null
+    micStream = null
+    audioCtx = null
+  }
+
+  function startMic() {
+    if (!isMain || micStream || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return
+    // 测试实例（LX_TEST_MUTE/LX_TEST_HIDDEN）不碰麦克风，避免占用用户设备
+    if (api.appInfo) {
+      api.appInfo().then(function (info) {
+        if (info && (info.testMute || info.testHidden)) return
+        doStartMic()
+      }).catch(function () {})
+    } else doStartMic()
+  }
+
+  function doStartMic() {
+    navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 }
+    }).then(function (stream) {
+      micStream = stream
+      var AC = window.AudioContext || window.webkitAudioContext
+      audioCtx = new AC()
+      var src = audioCtx.createMediaStreamSource(stream)
+      processor = audioCtx.createScriptProcessor(4096, 1, 1)
+      processor.onaudioprocess = function (e) {
+        var pcm = downsample(e.inputBuffer.getChannelData(0), audioCtx.sampleRate)
+        if (pcm.length) api.voiceFeed(pcm, 16000)
+      }
+      src.connect(processor)
+      processor.connect(audioCtx.destination)
+    }).catch(function (err) {
+      say('麦克风不可用：' + ((err && err.message) || '未知错误'))
+    })
+  }
+
+  function syncPanel() {
+    var en = $('voiceEnabled')
+    var wake = $('voiceWake')
+    var float = $('voiceFloating')
+    var sens = $('voiceSensitivity')
+    if (en) en.checked = !!state.enabled
+    if (wake) wake.checked = !!state.wakeEnabled
+    if (float) float.checked = !!state.floating
+    if (sens) sens.value = String(state.sensitivity || 3)
+  }
+
+  function patch(key, value) {
+    var p = {}
+    p[key] = value
+    api.voicePatch(p).then(function (next) {
+      if (next) { Object.assign(state, next); syncPanel() }
+    }).catch(function () {})
+  }
+
+  function bindPanel() {
+    var en = $('voiceEnabled')
+    var wake = $('voiceWake')
+    var float = $('voiceFloating')
+    var sens = $('voiceSensitivity')
+    if (en) en.addEventListener('change', function () { patch('enabled', en.checked) })
+    if (wake) wake.addEventListener('change', function () { patch('wakeEnabled', wake.checked) })
+    if (float) float.addEventListener('change', function () { patch('floating', float.checked) })
+    if (sens) sens.addEventListener('input', function () {
+      clearTimeout(sensTimer)
+      sensTimer = setTimeout(function () { patch('sensitivity', Number(sens.value)) }, 220)
+    })
+    var close = $('voicePanelClose')
+    if (close) close.addEventListener('click', function () { panel.hidden = true })
+    var floatClose = $('voiceFloatClose')
+    if (floatClose) floatClose.addEventListener('click', function () {
+      api.voiceCloseFloating().catch(function () {})
+    })
+  }
+
+  function execute(intent) {
+    var c = window.LxVoiceController
+    if (!c || !intent) return
+    var label = ''
+    switch (intent.action) {
+      case 'next': c.next(); label = '已切歌'; break
+      case 'prev': c.prev(); label = '上一首'; break
+      case 'toggle': c.toggle(); label = '已切换播放'; break
+      case 'play': c.play(); label = '已播放'; break
+      case 'pause': c.pause(); label = '已暂停'; break
+      case 'stop': c.stop(); label = '已停止'; break
+      case 'volume': c.volume(intent.value); label = '音量 ' + Math.round(intent.value * 100); break
+      case 'volumeUp': c.volumeStep(intent.value || 0.1); label = '音量调高'; break
+      case 'volumeDown': c.volumeStep(-(intent.value || 0.1)); label = '音量调低'; break
+      case 'mute': c.mute(); label = '已静音'; break
+      case 'unmute': c.unmute(); label = '已取消静音'; break
+      case 'mode': c.mode(intent.value); label = '模式已切换'; break
+      case 'seek': c.seek(intent.value); label = intent.value > 0 ? '快进 10 秒' : '快退 10 秒'; break
+      case 'favorite': c.favorite(); label = '已收藏'; break
+      case 'unfavorite': c.unfavorite(); label = '已取消收藏'; break
+      case 'playSong': {
+        var ok = c.playSong(intent.query)
+        label = ok ? '正在播放：' + intent.query : '本地曲库没找到：' + intent.query
+        break
+      }
+      case 'voiceOff': patch('enabled', false); label = '语音已关闭'; break
+      case 'empty': label = '没听清，再说一次'; break
+      case 'error': label = '识别失败'; break
+      case 'unknown': label = '这条指令还不会'; break
+      default: return
+    }
+    say(label)
+  }
+
+  function init() {
+    if (!orb) return
+    bindPanel()
+    if (dock) dock.hidden = false
+
+    orb.addEventListener('click', function () {
+      if (panel) panel.hidden = true
+      api.voiceClickTalk().catch(function () {})
+      say('在听，请说指令…', 4000)
+    })
+    orb.addEventListener('contextmenu', function (e) {
+      e.preventDefault()
+      if (panel) panel.hidden = !panel.hidden
+    })
+
+    api.onVoiceStatus(function (s) {
+      if (!s) return
+      Object.assign(state, s)
+      orb.classList.toggle('listening', s.state === 'listening')
+      orb.classList.toggle('error', s.state === 'error')
+      syncPanel()
+      if (s.state === 'listening') say('在听，请说指令…', 4000)
+      else if (s.state === 'error') say('语音模型加载失败：' + (s.error || '未知错误'), 6000)
+      else if (s.state === 'ready' || s.state === 'off') {
+        if (s.enabled) startMic()
+        else stopMic()
+      }
+    })
+    api.onVoiceWake(function (p) {
+      orb.classList.add('listening')
+      say('听到「' + ((p && p.keyword) || '唤醒词') + '」，请说指令…', 4000)
+    })
+    api.onVoiceRecognized(function (p) {
+      orb.classList.remove('listening')
+      if (!p) return
+      say(p.text ? '听到：' + p.text : '没听清，再说一次')
+      if (isMain && p.intent) execute(p.intent)
+    })
+
+    api.voiceState().then(function (s) {
+      if (!s) return
+      Object.assign(state, s)
+      syncPanel()
+      if (s.enabled && s.ready) startMic()
+    }).catch(function () {})
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init)
+  else init()
+})()

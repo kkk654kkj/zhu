@@ -1,0 +1,132 @@
+/* v2.8.65 离线语音挂件：主界面内嵌 + 桌面悬浮共用 */
+:root {
+  --voice-bg: #171b22;
+  --voice-fg: #e8ebf0;
+  --voice-muted: #9aa3b2;
+  --voice-line: rgba(255, 255, 255, .12);
+  --voice-accent: #ff6b81;
+}
+[data-theme="light"] {
+  --voice-bg: #ffffff;
+  --voice-fg: #1d2430;
+  --voice-muted: #5f6b7d;
+  --voice-line: rgba(0, 0, 0, .12);
+  --voice-accent: #e5484d;
+}
+[hidden] { display: none !important; }
+
+.voice-dock {
+  position: fixed;
+  left: 18px;
+  bottom: 88px;
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  font: 12px/1.5 system-ui, "Microsoft YaHei", sans-serif;
+}
+.voice-orb {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  border: 1px solid var(--voice-line);
+  background: radial-gradient(circle at 35% 30%, #ff9aa8, var(--voice-accent) 62%, #b83245);
+  color: #fff;
+  font-size: 21px;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .35);
+  transition: transform .15s ease, filter .15s ease;
+}
+.voice-orb:hover { transform: translateY(-2px); filter: brightness(1.08); }
+.voice-orb:active { transform: scale(.96); }
+.voice-orb.error { filter: grayscale(.8); }
+.voice-ring {
+  position: absolute;
+  inset: -5px;
+  border-radius: 50%;
+  border: 2px solid var(--voice-accent);
+  opacity: 0;
+  pointer-events: none;
+}
+.voice-orb.listening .voice-ring { animation: voice-pulse 1s ease-out infinite; }
+@keyframes voice-pulse {
+  0% { opacity: .85; transform: scale(.9); }
+  100% { opacity: 0; transform: scale(1.5); }
+}
+.voice-bubble {
+  max-width: 230px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--voice-bg);
+  color: var(--voice-fg);
+  border: 1px solid var(--voice-line);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, .28);
+  word-break: break-all;
+}
+.voice-panel {
+  width: 250px;
+  padding: 12px;
+  border-radius: 14px;
+  background: var(--voice-bg);
+  color: var(--voice-fg);
+  border: 1px solid var(--voice-line);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, .35);
+}
+.voice-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.voice-panel button {
+  border: 0;
+  background: transparent;
+  color: var(--voice-muted);
+  cursor: pointer;
+  font-size: 15px;
+}
+.voice-panel label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 6px 0;
+  color: var(--voice-fg);
+  cursor: pointer;
+}
+.voice-panel input[type="range"] { flex: 1; accent-color: var(--voice-accent); }
+.voice-panel input[type="checkbox"] { accent-color: var(--voice-accent); }
+.voice-tip { margin-top: 8px; color: var(--voice-muted); font-size: 11px; }
+
+/* 桌面悬浮：无边框透明窗 */
+html.voice-float, body.voice-float {
+  margin: 0;
+  width: 132px;
+  height: 132px;
+  overflow: visible;
+  background: transparent;
+  color: var(--voice-fg);
+  font: 12px/1.5 system-ui, "Microsoft YaHei", sans-serif;
+  -webkit-user-select: none;
+}
+.voice-float .voice-dock {
+  position: relative;
+  left: 18px;
+  bottom: auto;
+  top: 18px;
+}
+.voice-float .voice-orb { width: 92px; height: 92px; font-size: 30px; }
+.voice-float .voice-dock { -webkit-app-region: drag; }
+.voice-float .voice-orb,
+.voice-float .voice-panel button,
+.voice-float .voice-panel input { -webkit-app-region: no-drag; }
+.voice-float .voice-bubble,
+.voice-float .voice-panel {
+  position: absolute;
+  top: -6px;
+  left: 100px;
+  width: 230px;
+}
