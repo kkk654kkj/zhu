@@ -136,6 +136,11 @@
     })
     var close = $('voicePanelClose')
     if (close) close.addEventListener('click', function () { panel.hidden = true })
+    var dockResetBtn = $('voiceDockReset')
+    if (dockResetBtn) dockResetBtn.addEventListener('click', function () {
+      if (window.LxVoiceDockReset) window.LxVoiceDockReset()
+      say('小球位置已复位', 1500)
+    })
     var floatClose = $('voiceFloatClose')
     if (floatClose) floatClose.addEventListener('click', function () {
       api.voiceCloseFloating().catch(function () {})
@@ -189,18 +194,72 @@
     bindPanel()
     showVersion()
     if (dock) dock.hidden = false
+    dockRestore()
+    window.addEventListener('resize', function () {
+      if (isFloat || !dock || !localStorage.getItem(DOCK_KEY)) return
+      var r = dock.getBoundingClientRect()
+      dockApply(dockClamp(r.left, r.top), false)
+    })
 
-    // ---- v2.8.81：按下压扁、松手回弹；浮窗里按住小球可以直接拖动 ----
+    // ---- v2.8.81/2.8.83：按下压扁、松手回弹；按住小球可拖动 ----
+    // 浮窗：拖的是整个窗口（走 IPC 改窗口坐标）。
+    // 主界面：拖的是小球本身（固定定位改成 left/top，位置存 localStorage，重开还在）。
     var isFloat = document.documentElement.classList.contains('voice-float')
     var dragState = null
     var suppressClick = false
+    var DOCK_KEY = 'lx.voiceDockPos'
+
+    function dockClamp(left, top) {
+      var w = dock ? dock.offsetWidth : 56
+      var h = dock ? dock.offsetHeight : 56
+      var maxL = Math.max(4, window.innerWidth - w - 4)
+      var maxT = Math.max(4, window.innerHeight - h - 4)
+      return { left: Math.min(maxL, Math.max(4, Math.round(left))), top: Math.min(maxT, Math.max(4, Math.round(top))) }
+    }
+
+    function dockApply(pos, save) {
+      if (!dock) return
+      dock.style.left = pos.left + 'px'
+      dock.style.top = pos.top + 'px'
+      dock.style.bottom = 'auto'
+      dock.style.right = 'auto'
+      if (save) { try { localStorage.setItem(DOCK_KEY, JSON.stringify(pos)) } catch (_) {} }
+    }
+
+    function dockRestore() {
+      if (!dock || isFloat) return
+      try {
+        var raw = localStorage.getItem(DOCK_KEY)
+        if (!raw) return
+        var p = JSON.parse(raw)
+        if (p && typeof p.left === 'number' && typeof p.top === 'number') dockApply(dockClamp(p.left, p.top), false)
+      } catch (_) {}
+    }
+
+    function dockReset() {
+      if (!dock || isFloat) return
+      dock.style.left = ''
+      dock.style.top = ''
+      dock.style.bottom = ''
+      dock.style.right = ''
+      try { localStorage.removeItem(DOCK_KEY) } catch (_) {}
+    }
+    window.LxVoiceDockReset = dockReset
 
     orb.addEventListener('pointerdown', function (e) {
       if (e && e.button !== 0) return
       orb.classList.add('is-pressed')
       orb.classList.remove('is-pop')
-      if (!isFloat) return
-      dragState = { x: e.screenX, y: e.screenY, moved: 0 }
+      var rect = dock ? dock.getBoundingClientRect() : null
+      dragState = {
+        x: e.screenX,
+        y: e.screenY,
+        sx: e.screenX,
+        sy: e.screenY,
+        left: rect ? rect.left : 0,
+        top: rect ? rect.top : 0,
+        moved: 0
+      }
       try { orb.setPointerCapture(e.pointerId) } catch (_) {}
     })
 
@@ -216,7 +275,14 @@
         orb.classList.add('is-dragging')
         orb.classList.remove('is-pressed')
       }
-      if (orb.classList.contains('is-dragging')) api.voiceMoveFloat(dx, dy).catch(function () {})
+      if (!orb.classList.contains('is-dragging')) return
+      if (isFloat) {
+        api.voiceMoveFloat(dx, dy).catch(function () {})
+      } else {
+        var totalX = e.screenX - dragState.sx
+        var totalY = e.screenY - dragState.sy
+        dockApply(dockClamp(dragState.left + totalX, dragState.top + totalY), false)
+      }
     })
 
     function endPress(e) {
@@ -227,6 +293,15 @@
       if (e) { try { orb.releasePointerCapture(e.pointerId) } catch (_) {} }
       if (dragged) {
         suppressClick = true // 拖完不要当点击（否则会误触发「在听」）
+        if (!isFloat && dock) {
+          // 贴边吸附：离左/右边缘 24px 以内就吸过去，避免半个球挂在窗口外
+          var r = dock.getBoundingClientRect()
+          var left = r.left
+          var edge = 24
+          if (left < edge) left = 4
+          else if (left + r.width > window.innerWidth - edge) left = window.innerWidth - r.width - 4
+          dockApply(dockClamp(left, r.top), true)
+        }
         return
       }
       orb.classList.add('is-pop')

@@ -166,6 +166,18 @@
 .voice-panel input[type="range"] { flex: 1; accent-color: var(--voice-accent); }
 .voice-panel input[type="checkbox"] { accent-color: var(--voice-accent); }
 .voice-tip { margin-top: 8px; color: var(--voice-muted); font-size: 11px; }
+/* v2.8.83：小球拖歪了可以一键复位 */
+.voice-reset {
+  margin-top: 6px;
+  padding: 3px 8px;
+  font-size: 11px;
+  color: var(--voice-muted);
+  background: transparent;
+  border: 1px solid var(--voice-line);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.voice-reset:hover { color: var(--voice-fg); border-color: var(--voice-accent); }
 
 /* 桌面悬浮：无边框透明窗 */
 html.voice-float, body.voice-float {

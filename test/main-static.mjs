@@ -1158,6 +1158,14 @@ function main() {
       /@keyframes voice-drag-wobble/.test(css71) &&
       /\.voice-orb\.is-pressed/.test(css71) &&
       /\.voice-orb\.is-dragging/.test(css71))
+    ok('v2.8.83：主界面小球可拖动（left/top + localStorage + 贴边吸附 + 复位按钮）',
+      /function dockApply\(pos, save\)/.test(widget71) &&
+      /localStorage\.setItem\(DOCK_KEY/.test(widget71) &&
+      /function dockRestore\(\)/.test(widget71) &&
+      /window\.LxVoiceDockReset = dockReset/.test(widget71) &&
+      /dockApply\(dockClamp\(dragState\.left \+ totalX/.test(widget71) &&
+      /id="voiceDockReset"/.test(read('src/renderer/index.html')) &&
+      /\.voice-reset \{/.test(css71))
     ok('v2.8.81：浮窗拖动走 IPC（按下小球即可拖，松手不当点击）',
       /ipcMain\.handle\('voice:moveFloat'/.test(read('src/main/main.js')) &&
       /voiceMoveFloat: \(dx, dy\) => invoke\('voice:moveFloat', dx, dy\)/.test(read('src/main/preload.js')) &&
