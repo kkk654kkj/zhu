@@ -197,10 +197,11 @@ html.voice-float, body.voice-float {
   top: 18px;
 }
 .voice-float .voice-orb { width: 92px; height: 92px; font-size: 30px; }
-.voice-float .voice-dock { -webkit-app-region: drag; }
 .voice-float .voice-orb,
+.voice-float .voice-panel,
 .voice-float .voice-panel button,
-.voice-float .voice-panel input { -webkit-app-region: no-drag; }
+.voice-float .voice-panel input,
+.voice-float .voice-detail { -webkit-app-region: no-drag; }
 .voice-float .voice-bubble,
 .voice-float .voice-panel {
   position: absolute;
@@ -208,3 +209,76 @@ html.voice-float, body.voice-float {
   left: 100px;
   width: 230px;
 }
+
+/* v2.8.86：小球默认保持 132×132；点击后扩大透明窗口显示详情卡。 */
+html.voice-float-expanded, body.voice-float-expanded { width: 430px; height: 350px; }
+.voice-float-expanded .voice-dock { left: auto; right: 20px; top: auto; bottom: 20px; }
+.voice-float-expanded .voice-bubble,
+.voice-float-expanded .voice-panel { top: 12px; left: 12px; }
+.voice-orb-state {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #7d8798;
+  border: 2px solid #171b22;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, .45);
+}
+.voice-orb-state[data-kind="ready"] { background: #45c48a; }
+.voice-orb-state[data-kind="listening"] { background: #ff6b81; animation: voice-pulse 1s ease-out infinite; }
+.voice-orb-state[data-kind="loading"] { background: #f0b35a; }
+.voice-orb-state[data-kind="error"] { background: #ef5d6c; }
+.voice-orb-state[data-kind="off"] { background: #7d8798; }
+.voice-detail {
+  position: absolute;
+  right: 122px;
+  bottom: 20px;
+  width: 288px;
+  padding: 13px;
+  border-radius: 16px;
+  background: var(--voice-bg);
+  color: var(--voice-fg);
+  border: 1px solid var(--voice-line);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, .4);
+}
+.voice-detail-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 11px; }
+.voice-state { font-size: 11px; color: var(--voice-muted); }
+.voice-state[data-kind="listening"] { color: var(--voice-accent); }
+.voice-state[data-kind="error"] { color: #ef5d6c; }
+.voice-detail-actions { display: flex; align-items: center; gap: 5px; }
+.voice-detail-actions button {
+  border: 1px solid var(--voice-line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--voice-muted);
+  cursor: pointer;
+  padding: 2px 7px;
+  font-size: 11px;
+}
+.voice-detail-actions button:hover:not(:disabled) { color: var(--voice-fg); border-color: var(--voice-accent); }
+.voice-detail-actions button:disabled { opacity: .4; cursor: not-allowed; }
+.voice-track { display: flex; gap: 11px; min-width: 0; }
+.voice-cover-wrap {
+  flex: 0 0 62px;
+  width: 62px;
+  height: 62px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: rgba(127, 127, 127, .14);
+  border: 1px solid var(--voice-line);
+}
+.voice-cover { display: block; width: 100%; height: 100%; object-fit: cover; }
+.voice-cover-empty { display: grid; place-items: center; width: 100%; height: 100%; color: var(--voice-muted); font-size: 10px; }
+.voice-track-copy { min-width: 0; flex: 1; }
+.voice-track-title { font-size: 14px; font-weight: 650; line-height: 1.4; overflow-wrap: anywhere; }
+.voice-track-artist { margin-top: 3px; color: var(--voice-muted); font-size: 11px; overflow-wrap: anywhere; }
+.voice-track-album { margin-top: 2px; color: var(--voice-muted); font-size: 10px; overflow-wrap: anywhere; }
+.voice-play-state { margin-top: 12px; font-size: 11px; color: var(--voice-accent); }
+.voice-progress { height: 4px; margin-top: 7px; border-radius: 4px; background: rgba(127, 127, 127, .22); overflow: hidden; }
+.voice-progress span { display: block; width: 0; height: 100%; background: var(--voice-accent); transition: width .2s linear; }
+.voice-times { display: flex; justify-content: space-between; margin-top: 4px; color: var(--voice-muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.voice-meta { display: flex; justify-content: space-between; gap: 8px; margin-top: 9px; color: var(--voice-muted); font-size: 10px; }
+.voice-error { margin-top: 9px; padding: 6px 8px; border-radius: 7px; color: #ff9ca6; background: rgba(239, 93, 108, .12); font-size: 11px; overflow-wrap: anywhere; }
+.voice-detail-tip { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--voice-line); color: var(--voice-muted); font-size: 10px; text-align: center; }

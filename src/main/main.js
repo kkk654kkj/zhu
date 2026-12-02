@@ -25,6 +25,7 @@ const WATCHP = require('./watch-plan')   // v3.3.78：监视防抖与「只重�
 // v2.8.65：离线语音（master 本地版专用；模型全在本地，运行时零网络）
 const VOICE = require('./voice-engine')
 const VOICEW = require('./voice-window')
+const VOICEP = require('./voice-playback')
 
 const isDev = process.argv.includes('--dev')
 /** v3.3.29 后台守卫：测试/成品实测实例绝不显示窗口、绝不抢前台焦点。
@@ -185,6 +186,8 @@ let quitting = false
 let activeScan = null
 /** v2.8.65：离线语音引擎（在 store 初始化后才实例化） */
 let voiceEngine = null
+/** 最近一次播放展示快照；浮窗加载完成时由 voice-window 补发。 */
+let voicePlayback = null
 
 
 
@@ -1157,6 +1160,9 @@ function registerShortcuts() {
 // 第四轮 §4.1 #1：第二实例带来的文件，窗口就绪后补发
 let lastOpenFiles = null
 
+// 本地版没有在线直链缓存；声明具名 noop，供共享 mpv-manager 的失败链调用。
+function invalidateCurrentStream() {}
+
 // 共享状态访问器：全部走 getter（各子模块 init 注入后即时求值，无视声明顺序）
 const G = {
   get logLine() { return logLine },
@@ -1177,7 +1183,7 @@ const G = {
   // 时会调 G.invalidateCurrentStream()（online 侧用于作废过期签名直链）。拆分时
   // 这个 getter 只加在 online 的 G 里，master 走到这条冷路径就抛 TypeError。
   // 本地版无需作废任何东西，给幂等 noop；不改共享文件以免扩大两侧差异。
-  get invalidateCurrentStream() { return () => {} },
+  get invalidateCurrentStream() { return invalidateCurrentStream },
   get miniActive() { return miniActive },
   get isDev() { return isDev },
   get fsp() { return fsp },
@@ -1910,6 +1916,13 @@ function registerDlyricIpc() {
     if (!voiceEngine || !payload) return
     voiceEngine.feed(payload.samples, payload.sampleRate)
   })
+  // 主窗口上报播放展示快照；只认主窗口，且由白名单函数过滤字段。
+  ipcMain.handle('voice:playback', (e, payload) => {
+    if (!win || win.isDestroyed() || e.sender !== win.webContents) return false
+    voicePlayback = VOICEP.sanitizePlayback(payload)
+    VOICEW.sendToVoiceWindow('voice:playback', voicePlayback)
+    return true
+  })
   ipcMain.handle('voice:state', () => {
     if (!voiceEngine) return { state: 'off', ready: false, enabled: false }
     return {
@@ -1957,10 +1970,15 @@ function registerDlyricIpc() {
     if (!VOICEW.isVoiceWindowOpen()) return false
     return VOICEW.moveVoiceWindow(Number(dx) || 0, Number(dy) || 0)
   })
+  ipcMain.handle('voice:resizeFloat', (event, expanded) => {
+    if (!VOICEW.isVoiceWindowOpen()) return false
+    return VOICEW.resizeVoiceWindow(!!expanded)
+  })
 
   ipcMain.handle('voice:openFloating', () => {
+    if (store) store.patch({ settings: { voice: { floating: true } } })
     VOICEW.createVoiceWindow(TEST_HIDDEN)
-    if (voiceEngine) voiceEngine.status('ready')
+    if (voiceEngine) voiceEngine.status(voiceEngine.ready ? 'ready' : (voiceEngine.enabled ? 'loading' : 'off'))
     return VOICEW.isVoiceWindowOpen()
   })
   ipcMain.handle('voice:closeFloating', () => {
@@ -2432,6 +2450,21 @@ if (gotLock) cleanChromiumCache().catch(() => {})
       }
     })
     voiceEngine.applySettings(store.get().settings)
+    VOICEW.initVoiceWindow({
+      onStateChange(open) {
+        logLine('[voice] floating-state=' + !!open + ' quitting=' + quitting)
+        // 用户关掉浮窗后立即同步主窗口并持久化；退出应用不覆盖用户上次设置。
+        if (!open && !quitting && store) {
+          const voice = store.get().settings.voice || {}
+          if (voice.floating) {
+            store.patch({ settings: { voice: { floating: false } } })
+            store.flush() // 关闭状态立即落盘，避免刚关就退出/崩溃导致下次又恢复
+          }
+        }
+        sendToRenderer('voice:floating', { open: !!open })
+      },
+      getPlayback: () => voicePlayback
+    })
 
     killOrphanMpv()
 

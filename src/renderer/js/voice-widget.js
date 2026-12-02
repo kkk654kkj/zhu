@@ -12,7 +12,12 @@
   var orb = $('voiceOrb')
   var bubble = $('voiceBubble')
   var panel = $('voicePanel')
+  var detail = $('voiceDetail')
   var dock = $('voiceDock') || document.querySelector('.voice-dock')
+  var isFloat = document.documentElement.classList.contains('voice-float')
+  var floatView = null
+  var playback = null
+  var coverSrc = ''
   var micStream = null
   var audioCtx = null
   var processor = null
@@ -103,6 +108,89 @@
     }).catch(function () {})
   }
 
+  function setFloatView(view) {
+    if (!isFloat) return
+    floatView = view === 'panel' || view === 'detail' ? view : null
+    if (panel) panel.hidden = floatView !== 'panel'
+    if (detail) detail.hidden = floatView !== 'detail'
+    document.documentElement.classList.toggle('voice-float-expanded', !!floatView)
+    if (api.voiceResizeFloat) api.voiceResizeFloat(!!floatView).catch(function () {})
+  }
+
+  function fmtTime(sec) {
+    var n = Number(sec)
+    if (!Number.isFinite(n) || n < 0) return '0:00'
+    n = Math.floor(n)
+    return Math.floor(n / 60) + ':' + String(n % 60).padStart(2, '0')
+  }
+
+  function setText(id, value) {
+    var el = $(id)
+    if (el) el.textContent = String(value == null ? '' : value)
+  }
+
+  function renderPlayback(data) {
+    playback = data && typeof data === 'object' ? data : null
+    if (!detail) return
+    var track = playback && playback.track
+    var hasData = !!(playback && playback.hasData)
+    var title = track && track.title ? track.title : (track ? '未命名曲目' : '')
+    var artist = track && track.artist ? track.artist : '未知歌手'
+    var album = track && track.album ? track.album : '未知专辑'
+    var error = playback && playback.error ? playback.error : ''
+    var playState = !hasData ? '正在读取播放信息…'
+      : (!track ? '等待播放' : (error ? '播放失败' : (playback.loading ? '正在加载…' : (playback.playing ? '正在播放' : '已暂停'))))
+    setText('voiceTitle', title || (!hasData ? '正在读取播放信息…' : '暂未播放'))
+    setText('voiceArtist', track ? artist : (!hasData ? '请稍候' : '从曲库选择一首歌'))
+    setText('voiceAlbum', track ? album : '')
+    setText('voicePlayState', playState)
+    setText('voiceSource', track ? (track.online ? '在线音源' : '本地音乐') : '暂无音源')
+    setText('voiceOutput', playback && playback.output ? playback.output : '输出状态未知')
+    var cur = playback ? Number(playback.currentTime) || 0 : 0
+    var dur = playback ? Number(playback.duration) || 0 : 0
+    var ratio = dur > 0 ? Math.max(0, Math.min(100, cur / dur * 100)) : 0
+    setText('voiceTime', fmtTime(cur))
+    setText('voiceDuration', dur > 0 ? fmtTime(dur) : '--:--')
+    var fill = $('voiceProgressFill')
+    if (fill) fill.style.width = ratio.toFixed(2) + '%'
+    var progress = $('voiceProgress')
+    if (progress) progress.setAttribute('aria-valuenow', String(Math.round(ratio)))
+    var errEl = $('voiceError')
+    if (errEl) { errEl.hidden = !error; errEl.textContent = error ? '播放失败：' + error : '' }
+
+    var cover = $('voiceCover')
+    var empty = $('voiceCoverEmpty')
+    var nextCover = track && track.cover ? track.cover : ''
+    if (cover && empty) {
+      if (nextCover !== coverSrc) {
+        coverSrc = nextCover
+        cover.hidden = true
+        empty.hidden = false
+        empty.textContent = nextCover ? '封面加载中…' : '暂无封面'
+        if (nextCover) {
+          cover.onload = function () { if (coverSrc === nextCover) { cover.hidden = false; empty.hidden = true } }
+          cover.onerror = function () { if (coverSrc === nextCover) { cover.hidden = true; empty.hidden = false; empty.textContent = '封面加载失败' } }
+          cover.src = nextCover
+        } else cover.removeAttribute('src')
+      } else if (!nextCover) empty.textContent = '暂无封面'
+    }
+  }
+
+  function syncVoiceStatus(s) {
+    var kind = !state.enabled ? 'off' : (s && s.state === 'error' ? 'error' : ((!state.ready && (s && s.state === 'loading')) ? 'loading' : ((s && s.state === 'listening') ? 'listening' : 'ready')))
+    var label = kind === 'off' ? '语音已关闭' : (kind === 'error' ? '语音模型异常' : (kind === 'loading' ? '语音模型加载中' : (kind === 'listening' ? '正在聆听' : '待唤醒 · 说「猪」')))
+    var dot = $('voiceOrbState')
+    if (dot) { dot.hidden = false; dot.dataset.kind = kind; dot.title = label }
+    var status = $('voiceDetailState')
+    if (status) { status.dataset.kind = kind; status.textContent = label }
+    var talk = $('voiceDetailTalk')
+    if (talk) {
+      talk.disabled = kind === 'off' || kind === 'error' || kind === 'loading'
+      talk.title = talk.disabled ? label : '点击说话'
+    }
+    if (orb) orb.setAttribute('aria-label', isFloat ? '点击展开歌曲与语音详情' : label)
+  }
+
   function syncPanel() {
     var en = $('voiceEnabled')
     var wake = $('voiceWake')
@@ -135,7 +223,17 @@
       sensTimer = setTimeout(function () { patch('sensitivity', Number(sens.value)) }, 220)
     })
     var close = $('voicePanelClose')
-    if (close) close.addEventListener('click', function () { panel.hidden = true })
+    if (close) close.addEventListener('click', function () {
+      if (isFloat) setFloatView(null)
+      else if (panel) panel.hidden = true
+    })
+    var detailClose = $('voiceDetailClose')
+    if (detailClose) detailClose.addEventListener('click', function () { setFloatView(null) })
+    var detailTalk = $('voiceDetailTalk')
+    if (detailTalk) detailTalk.addEventListener('click', function () {
+      api.voiceClickTalk().catch(function () {})
+      say('在听，请说指令…', 8000)
+    })
     var dockResetBtn = $('voiceDockReset')
     if (dockResetBtn) dockResetBtn.addEventListener('click', function () {
       if (window.LxVoiceDockReset) window.LxVoiceDockReset()
@@ -204,7 +302,6 @@
     // ---- v2.8.81/2.8.83：按下压扁、松手回弹；按住小球可拖动 ----
     // 浮窗：拖的是整个窗口（走 IPC 改窗口坐标）。
     // 主界面：拖的是小球本身（固定定位改成 left/top，位置存 localStorage，重开还在）。
-    var isFloat = document.documentElement.classList.contains('voice-float')
     var dragState = null
     var suppressClick = false
     var DOCK_KEY = 'lx.voiceDockPos'
@@ -313,14 +410,28 @@
 
     orb.addEventListener('click', function () {
       if (suppressClick) { suppressClick = false; return }
+      if (isFloat) {
+        setFloatView(floatView === 'detail' ? null : 'detail')
+        return
+      }
       if (panel) panel.hidden = true
       api.voiceClickTalk().catch(function () {})
       say('在听，请说指令…', 8000)
     })
     orb.addEventListener('contextmenu', function (e) {
       e.preventDefault()
-      if (panel) panel.hidden = !panel.hidden
+      if (isFloat) setFloatView(floatView === 'panel' ? null : 'panel')
+      else if (panel) panel.hidden = !panel.hidden
     })
+    document.addEventListener('keydown', function (e) {
+      if (isFloat && e.key === 'Escape' && floatView) setFloatView(null)
+    })
+
+    if (api.onVoiceFloating) api.onVoiceFloating(function (p) {
+      state.floating = !!(p && p.open)
+      syncPanel()
+    })
+    if (api.onVoicePlayback) api.onVoicePlayback(renderPlayback)
 
     api.onVoiceStatus(function (s) {
       if (!s) return
@@ -328,6 +439,7 @@
       orb.classList.toggle('listening', s.state === 'listening')
       orb.classList.toggle('error', s.state === 'error')
       syncPanel()
+      syncVoiceStatus(s)
       if (s.state === 'listening') say('在听，请说指令…', 8000)
       else if (s.state === 'error') say('语音模型加载失败：' + (s.error || '未知错误'), 6000)
       else if (s.state === 'ready' || s.state === 'off') {
@@ -350,6 +462,8 @@
       if (!s) return
       Object.assign(state, s)
       syncPanel()
+      syncVoiceStatus(s)
+      renderPlayback(playback)
       if (s.enabled && s.ready) startMic()
     }).catch(function () {})
 

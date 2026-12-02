@@ -9,9 +9,35 @@
   <div class="voice-dock">
     <button class="voice-orb" id="voiceOrb" title="点击说话" aria-label="点击说话">
       <!-- v2.8.81：小球换成 7k7k 精灵物语那只小猫（点击/拖动有反馈） -->
-      <img class="voice-face" src="../assets/icon-128.png" alt="" draggable="false"><span class="voice-ring"></span>
+      <img class="voice-face" src="../assets/icon-128.png" alt="" draggable="false"><span class="voice-ring"></span><span class="voice-orb-state" id="voiceOrbState" hidden></span>
     </button>
     <div class="voice-bubble" id="voiceBubble" hidden>点我说话</div>
+    <section class="voice-detail" id="voiceDetail" aria-label="桌面挂件详情" hidden>
+      <div class="voice-detail-head">
+        <span class="voice-state" id="voiceDetailState">语音状态</span>
+        <div class="voice-detail-actions">
+          <button id="voiceDetailTalk" type="button" title="点击说话">说话</button>
+          <button id="voiceDetailClose" type="button" aria-label="收起详情">×</button>
+        </div>
+      </div>
+      <div class="voice-track">
+        <div class="voice-cover-wrap">
+          <img class="voice-cover" id="voiceCover" alt="歌曲封面" hidden>
+          <span class="voice-cover-empty" id="voiceCoverEmpty">暂无封面</span>
+        </div>
+        <div class="voice-track-copy">
+          <div class="voice-track-title" id="voiceTitle">暂未播放</div>
+          <div class="voice-track-artist" id="voiceArtist">从曲库选择一首歌</div>
+          <div class="voice-track-album" id="voiceAlbum"></div>
+        </div>
+      </div>
+      <div class="voice-play-state" id="voicePlayState">等待播放</div>
+      <div class="voice-progress" id="voiceProgress" role="progressbar" aria-label="播放进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="voiceProgressFill"></span></div>
+      <div class="voice-times"><span id="voiceTime">0:00</span><span id="voiceDuration">--:--</span></div>
+      <div class="voice-meta"><span id="voiceSource">本地音乐</span><span id="voiceOutput">系统共享输出</span></div>
+      <div class="voice-error" id="voiceError" role="status" hidden></div>
+      <div class="voice-detail-tip">点击小球收起 · 右键语音设置</div>
+    </section>
     <div class="voice-panel" id="voicePanel" hidden>
       <div class="voice-panel-head">本地语音<button id="voicePanelClose" aria-label="收起">×</button></div>
       <label><input type="checkbox" id="voiceEnabled"> 启用语音</label>

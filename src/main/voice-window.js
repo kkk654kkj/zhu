@@ -9,6 +9,20 @@ const { BrowserWindow, screen } = require('electron')
 let win = null
 let closing = false
 let reopen = false
+let onStateChange = null
+let getPlayback = null
+
+/** 主进程注入状态回写与播放信息读取，避免语音窗口模块反向依赖 main.js。 */
+function initVoiceWindow(options) {
+  const opts = options || {}
+  onStateChange = typeof opts.onStateChange === 'function' ? opts.onStateChange : null
+  getPlayback = typeof opts.getPlayback === 'function' ? opts.getPlayback : null
+}
+
+function notifyState(open) {
+  if (!onStateChange) return
+  try { onStateChange(!!open) } catch (err) { console.error('[voice] 状态同步失败:', err) }
+}
 
 function createVoiceWindow(isTestHidden) {
   if (win && !win.isDestroyed()) {
@@ -41,6 +55,12 @@ function createVoiceWindow(isTestHidden) {
     }
   })
   win.setAlwaysOnTop(true, 'floating')
+  win.webContents.on('did-finish-load', () => {
+    // 浮窗可能晚于主窗口启动；加载完成立即补发当前播放信息，避免详情卡空白。
+    if (!getPlayback || !win || win.isDestroyed()) return
+    const payload = getPlayback()
+    if (payload) sendToVoiceWindow('voice:playback', payload)
+  })
   win.loadFile(path.join(__dirname, '..', 'renderer', 'voice-widget.html'))
   win.on('closed', () => {
     win = null
@@ -49,11 +69,14 @@ function createVoiceWindow(isTestHidden) {
     // 「成功新建窗口」时复位 closed 早退路径够不着它，导致关过一次之后再开
     // createVoiceWindow 走 closing 早退、浮窗永远建不出来（重启才恢复）。
     closing = false
-    if (reopen) { reopen = false; createVoiceWindow(isTestHidden) }
+    if (reopen) { reopen = false; createVoiceWindow(isTestHidden); notifyState(true); return }
+    // 系统关闭、Alt+F4、面板关闭统一在这里回写；退出应用由 main.js 的 quitting 区分。
+    notifyState(false)
   })
   closing = false
   if (isTestHidden()) win.hide()
   else win.showInactive()
+  notifyState(true)
   return win
 }
 
@@ -68,6 +91,23 @@ function isVoiceWindowOpen() { return !!(win && !win.isDestroyed()) }
 /** 把语音状态推给浮窗（主窗口由 main.js 自己推） */
 function sendToVoiceWindow(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload)
+}
+
+/** 小球默认 132×132；展开详情时扩大透明窗口，收起时保持小球屏幕位置不变。 */
+function resizeVoiceWindow(expanded) {
+  if (!win || win.isDestroyed()) return false
+  const small = 132
+  const bounds = win.getBounds()
+  const open = !!expanded
+  if (open === (bounds.width > small)) return true
+  const size = open ? { width: 430, height: 350 } : { width: small, height: small }
+  const area = screen.getDisplayNearestPoint({ x: bounds.x, y: bounds.y }).workArea
+  const anchorX = bounds.x + (open ? bounds.width - 38 : 46)
+  const anchorY = bounds.y + (open ? bounds.height - 38 : 46)
+  const x = Math.max(area.x, Math.min(area.x + area.width - size.width, anchorX - size.width + 38))
+  const y = Math.max(area.y, Math.min(area.y + area.height - size.height, anchorY - size.height + 38))
+  win.setBounds({ x: Math.round(x), y: Math.round(y), width: size.width, height: size.height })
+  return true
 }
 
 /**
@@ -87,8 +127,10 @@ function moveVoiceWindow(dx, dy) {
 }
 
 module.exports = {
+  initVoiceWindow,
   createVoiceWindow,
   moveVoiceWindow,
+  resizeVoiceWindow,
   closeVoiceWindow,
   isVoiceWindowOpen,
   sendToVoiceWindow

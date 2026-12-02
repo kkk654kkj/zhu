@@ -45,7 +45,7 @@ console.log('\n[1] voice-window.js：closed 回调复位 closing（旧代码没�
     `reset@${seg.indexOf('closing = false')} reopen@${seg.indexOf('createVoiceWindow(isTestHidden)')}`)
 }
 console.log('\n[2] voice-window.js：reopen 重建链保留')
-ok('closed 回调保留 reopen 重建', /if \(reopen\) \{ reopen = false; createVoiceWindow\(isTestHidden\) \}/.test(vw))
+ok('closed 回调保留 reopen 重建', /if \(reopen\) \{ reopen = false; createVoiceWindow\(isTestHidden\)(?:; notifyState\(true\); return)? \}/.test(vw))
 ok('createVoiceWindow 保留 closing 早退（防关窗途中重复建窗）', /if \(closing\) \{ reopen = true; return null \}/.test(vw))
 
 console.log('\n[3] main.js：voice:patch floating 开浮窗前先收旧窗')

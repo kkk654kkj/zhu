@@ -28,6 +28,7 @@ const state = {
   historyId: null,       // 最近一条已写入历史的曲目 id（去重，见 state-change 处理）
   gainsCleared: false,   // 分析途中点了「清除分析数据」→ 收尾时不要再写回
   consecutiveFails: 0, // 连续播放失败次数（>=3 停止自动跳过）
+  voicePlaybackError: '',
   autoSkipping: false,
   skipTimer: null,
   mini: false,           // 迷你模式（窗口尺寸由主进程管，这里管布局）
@@ -43,6 +44,7 @@ const state = {
 
 let player = null
 let audio = null
+let lastVoicePlaybackAt = 0
 
 /* ================= 启动 ================= */
 
@@ -335,6 +337,11 @@ async function boot() {
   renderPlaylists()
 
   restoreSession(session)
+  pushVoicePlayback(true)
+  if (window.api.onVoiceFloating) window.api.onVoiceFloating((p) => {
+    const open = !!(p && p.open)
+    state.settings.voice = { ...(state.settings.voice || {}), floating: open }
+  })
   switchView('all')
 
   if (!state.tracks.length) {
@@ -693,6 +700,38 @@ function setPlaybackLoading(on) {
   if (el) el.hidden = !on
 }
 
+/** 只把桌面挂件需要的播放信息交给主进程；进度事件节流到 250ms。 */
+function pushVoicePlayback(force) {
+  if (!window.api.voicePlayback || !player) return
+  const now = Date.now()
+  if (!force && now - lastVoicePlaybackAt < 250) return
+  lastVoicePlaybackAt = now
+  const track = player.current
+  let currentTime = 0
+  let duration = 0
+  try { currentTime = Number(audio && audio.currentTime) || 0 } catch (_) {}
+  try { duration = Number(audio && audio.duration) || 0 } catch (_) {}
+  window.api.voicePlayback({
+    track: track ? {
+      id: track.id,
+      title: track.title,
+      artist: track.artist,
+      album: track.album,
+      cover: track.cover,
+      online: track.online,
+      format: track.format,
+      sampleRate: track.sampleRate,
+      bitsPerSample: track.bitsPerSample
+    } : null,
+    playing: player.isPlaying,
+    loading: player.loading,
+    currentTime,
+    duration,
+    output: state.exclusive && !state.exclusiveFellBack ? '独占输出' : '系统共享输出',
+    error: state.voicePlaybackError
+  }).catch(function () {})
+}
+
 function bindPlayer() {
   player.on('track-change', (track) => {
     state.currentId = track.id
@@ -703,6 +742,8 @@ function bindPlayer() {
     if (!state.autoSkipping && state.consecutiveFails) state.consecutiveFails = 0
     cancelSkipTimer()
     state.lastErrKey = null        // 换曲后允许重新记错误
+    state.voicePlaybackError = ''
+    pushVoicePlayback(true)
     resetAb()                       // A-B 是"这一首之内"的事，换歌就作废
     updateMediaSession(track)
     applyTrackGain(track.id)
@@ -731,9 +772,14 @@ function bindPlayer() {
     if (prev) rememberResume(prev.id, pos)
   })
 
-  player.on('loading-change', (on) => setPlaybackLoading(on))
+  player.on('loading-change', (on) => {
+    setPlaybackLoading(on)
+    pushVoicePlayback(true)
+  })
 
   player.on('state-change', (playing) => {
+    if (playing) state.voicePlaybackError = ''
+    pushVoicePlayback(true)
     // 真正开始播放时才记一条历史（track-change 也会在仅加载时触发）
     if (playing && player.current && state.historyId !== player.current.id) {
       const id = player.current.id
@@ -763,6 +809,7 @@ function bindPlayer() {
   })
 
   player.on('time', (cur, dur) => {
+    pushVoicePlayback(false)
     // 播过 3 秒 = 真的在出声，连续失败计数清零（计数只认「没播出来」）
     if (cur > 3 && state.consecutiveFails) state.consecutiveFails = 0
     UI.setProgress(cur, dur)
@@ -800,6 +847,7 @@ function bindPlayer() {
 
   player.on('queue-change', (tracks, index) => {
     UI.renderQueue(tracks, index, state.currentId)
+    if (!player.current) pushVoicePlayback(true)
   })
 
   player.on('vol-change', (v, muted) => {
@@ -810,8 +858,10 @@ function bindPlayer() {
     if (!document.getElementById('audioPanel').hidden) paintExclusiveVolume()
   })
 
-  player.on('error', () => {
+  player.on('error', (err) => {
     const cur = player.current
+    state.voicePlaybackError = (err && err.message) || (audio && audio.lastError) || '音频输出失败或文件不可用'
+    pushVoicePlayback(true)
     // 同一首歌的重复报错只处理一次（mpvaudio 对同一文件可能连发
     // error / file-error 两类事件，不去重会一次失败跳两首）
     if (cur && state.lastErrKey === cur.id && Date.now() - state.lastErrAt < 2000) return

@@ -33,6 +33,7 @@ function applyExclusiveFallback() {
   UI.setSpectrumVisible(false)
   UI.setNorm(false)
   updateHifiBadge()
+  if (typeof pushVoicePlayback === 'function') pushVoicePlayback(true)
 }
 
 
