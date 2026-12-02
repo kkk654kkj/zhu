@@ -850,9 +850,14 @@ function bindPlayer() {
 
     // 排定时器前先清掉旧的，避免多次失败叠加多个定时器
     cancelSkipTimer()
+    // v2.8.84：排定时器时记下「当时是否在播」。回调里不能再看 player.isPlaying——
+    // 原生 <audio> error 触发后 paused 立即为 true，闸门会把自动跳曲吞掉（toast 却说已跳过）；
+    // MpvAudio 又不会翻 _paused，两后端行为分裂。统一为「当时在播就跳」。
+    // 等待窗口内用户暂停另有 state-change 里的 cancelSkipTimer 兜底，不靠这个闸门。
+    const wasPlaying = player.isPlaying
     state.skipTimer = setTimeout(() => {
       state.skipTimer = null
-      if (!player.isPlaying) return    // 用户在等待窗口里暂停了就别再强跳
+      if (!wasPlaying) return    // 排定时器时就没在播，别强跳
       state.autoSkipping = true
       try { player.skipToNext() } finally { state.autoSkipping = false }
     }, cur && cur.online ? 500 : 400)
