@@ -1940,7 +1940,13 @@ function registerDlyricIpc() {
     store.patch({ settings: { voice: nextVoice } })
     voiceEngine.applySettings(store.get().settings)
     if (nextVoice.floating !== before.floating) {
-      if (nextVoice.floating) VOICEW.createVoiceWindow(TEST_HIDDEN)
+      if (nextVoice.floating) {
+        // v2.8.85：开浮窗前先收旧窗——旧窗可能已被系统关掉（win=null 但
+        // closing 卡 true 的旧路径），直接 createVoiceWindow 会被早退拦掉；
+        // 先 close 再 create 保证每次开启都拿到一个全新的窗口。
+        VOICEW.closeVoiceWindow()
+        VOICEW.createVoiceWindow(TEST_HIDDEN)
+      }
       else VOICEW.closeVoiceWindow()
     }
     voiceEngine.status(voiceEngine.ready ? 'ready' : (voiceEngine.enabled ? 'loading' : 'off'))

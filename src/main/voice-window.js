@@ -45,6 +45,10 @@ function createVoiceWindow(isTestHidden) {
   win.on('closed', () => {
     win = null
     if (isTestHidden()) { /* 测试态不显示 */ }
+    // v2.8.85：closeVoiceWindow() 置的 closing 必须在这里复位——旧代码只在
+    // 「成功新建窗口」时复位 closed 早退路径够不着它，导致关过一次之后再开
+    // createVoiceWindow 走 closing 早退、浮窗永远建不出来（重启才恢复）。
+    closing = false
     if (reopen) { reopen = false; createVoiceWindow(isTestHidden) }
   })
   closing = false
