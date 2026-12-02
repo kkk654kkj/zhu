@@ -179,22 +179,29 @@
 }
 .voice-reset:hover { color: var(--voice-fg); border-color: var(--voice-accent); }
 
-/* 桌面悬浮：无边框透明窗 */
+/* 桌面悬浮：无边框透明窗
+ * v2.8.87：整窗不再滚动——右侧/下侧那两条原生滚动条（托条）不会再出现。
+ * 旧写法 overflow:visible 让根元素回退成 auto，内容一溢出就同时长出竖向+横向两条。 */
 html.voice-float, body.voice-float {
   margin: 0;
   width: 132px;
   height: 132px;
-  overflow: visible;
+  overflow: hidden;
   background: transparent;
   color: var(--voice-fg);
   font: 12px/1.5 system-ui, "Microsoft YaHei", sans-serif;
   -webkit-user-select: none;
 }
+html.voice-float::-webkit-scrollbar,
+body.voice-float::-webkit-scrollbar { width: 0; height: 0; display: none; }
+/* 绝对定位 + 收缩宽度：块级撑满 132 再 left:18 会向右溢出 18px，正是横条的来源之一 */
 .voice-float .voice-dock {
-  position: relative;
+  position: absolute;
   left: 18px;
-  bottom: auto;
   top: 18px;
+  right: auto;
+  bottom: auto;
+  width: max-content;
 }
 .voice-float .voice-orb { width: 92px; height: 92px; font-size: 30px; }
 .voice-float .voice-orb,
@@ -202,19 +209,42 @@ html.voice-float, body.voice-float {
 .voice-float .voice-panel button,
 .voice-float .voice-panel input,
 .voice-float .voice-detail { -webkit-app-region: no-drag; }
-.voice-float .voice-bubble,
+/* 小球态窗口只有 132 宽：气泡改成贴窗底的窄条（旧写法 left:100 + width:230 必然溢出） */
+.voice-float .voice-bubble {
+  position: fixed;
+  left: 6px;
+  right: 6px;
+  bottom: 6px;
+  top: auto;
+  width: auto;
+  max-height: 44px;
+  padding: 4px 6px;
+  overflow: hidden;
+  font-size: 10px;
+  line-height: 1.35;
+  text-align: center;
+}
 .voice-float .voice-panel {
-  position: absolute;
-  top: -6px;
-  left: 100px;
-  width: 230px;
+  position: fixed;
+  top: 12px;
+  left: 12px;
+  width: 250px;
 }
 
-/* v2.8.86：小球默认保持 132×132；点击后扩大透明窗口显示详情卡。 */
+/* v2.8.86：小球默认保持 132×132；点击后扩大透明窗口显示详情卡。
+ * v2.8.87：body 一并撑到窗口尺寸——旧规则只改 html，body 还是 132×132，
+ * 展开后小球会被算到 (-20,-20)、详情卡整块跑到窗口左外侧。 */
 html.voice-float-expanded, body.voice-float-expanded { width: 430px; height: 350px; }
+html.voice-float-expanded body.voice-float { width: 430px; height: 350px; }
 .voice-float-expanded .voice-dock { left: auto; right: 20px; top: auto; bottom: 20px; }
-.voice-float-expanded .voice-bubble,
-.voice-float-expanded .voice-panel { top: 12px; left: 12px; }
+.voice-float-expanded .voice-bubble {
+  top: 12px;
+  left: 12px;
+  right: auto;
+  bottom: auto;
+  width: 230px;
+  text-align: left;
+}
 .voice-orb-state {
   position: absolute;
   right: -3px;
@@ -233,9 +263,14 @@ html.voice-float-expanded, body.voice-float-expanded { width: 430px; height: 350
 .voice-orb-state[data-kind="off"] { background: #7d8798; }
 .voice-detail {
   position: absolute;
-  right: 122px;
+  /* v2.8.87：right 由 122 收窄到 118，配合 border-box 让卡片左边贴到 4px，
+   * 不再有 28px 露到窗口外面；同时限制最大高度，长标题也不会顶出窗口。 */
+  right: 118px;
   bottom: 20px;
   width: 288px;
+  box-sizing: border-box;
+  max-height: 306px;
+  overflow: hidden;
   padding: 13px;
   border-radius: 16px;
   background: var(--voice-bg);
@@ -272,9 +307,19 @@ html.voice-float-expanded, body.voice-float-expanded { width: 430px; height: 350
 .voice-cover { display: block; width: 100%; height: 100%; object-fit: cover; }
 .voice-cover-empty { display: grid; place-items: center; width: 100%; height: 100%; color: var(--voice-muted); font-size: 10px; }
 .voice-track-copy { min-width: 0; flex: 1; }
-.voice-track-title { font-size: 14px; font-weight: 650; line-height: 1.4; overflow-wrap: anywhere; }
-.voice-track-artist { margin-top: 3px; color: var(--voice-muted); font-size: 11px; overflow-wrap: anywhere; }
-.voice-track-album { margin-top: 2px; color: var(--voice-muted); font-size: 10px; overflow-wrap: anywhere; }
+/* v2.8.87：卡片高度封顶后，标题最多两行、歌手/专辑各一行，避免撑高后被裁掉底部信息 */
+.voice-track-title {
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.voice-track-artist { margin-top: 3px; color: var(--voice-muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.voice-track-album { margin-top: 2px; color: var(--voice-muted); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .voice-play-state { margin-top: 12px; font-size: 11px; color: var(--voice-accent); }
 .voice-progress { height: 4px; margin-top: 7px; border-radius: 4px; background: rgba(127, 127, 127, .22); overflow: hidden; }
 .voice-progress span { display: block; width: 0; height: 100%; background: var(--voice-accent); transition: width .2s linear; }

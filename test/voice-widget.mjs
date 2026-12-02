@@ -48,6 +48,7 @@ ok('重开不误写关闭', /if \(reopen\) \{ reopen = false; createVoiceWindow\
 ok('preload 暴露状态事件', /onVoiceFloating: \(cb\) => on\('voice:floating', cb\)/.test(preload))
 ok('主窗口同步内存设置', /state\.settings\.voice = \{ \.\.\.\(state\.settings\.voice \|\| \{\}\), floating: open \}/.test(app))
 ok('挂件面板同步勾选状态', /api\.onVoiceFloating/.test(widget) && /state\.floating = !!\(p && p\.open\)/.test(widget))
+ok('主窗口关闭时一并收掉浮窗（否则只能从托盘退出）', /quitting = true\s*\n\s*DLYW\.closeLyricWindow\(\)[\s\S]{0,400}?VOICEW\.closeVoiceWindow\(\)/.test(main))
 
 console.log('\n[3] 信息展示与实时更新')
 const html = read('src/renderer/voice-widget.html')
@@ -65,6 +66,15 @@ ok('进度节流 250ms', /now - lastVoicePlaybackAt < 250/.test(app))
 ok('主进程过滤并转发浮窗', /VOICEP\.sanitizePlayback\(payload\)/.test(main) && /VOICEW\.sendToVoiceWindow\('voice:playback', voicePlayback\)/.test(main))
 ok('浮窗加载完成补发当前快照', /did-finish-load/.test(vw) && /getPlayback\(\)/.test(vw))
 ok('白名单模块独立可测', /module\.exports = \{ sanitizePlayback \}/.test(vp))
+
+console.log('\n[4] 浮窗外框无滚动条（v2.8.87）')
+const floatBlock = css.slice(css.indexOf('html.voice-float, body.voice-float'), css.indexOf('.voice-float .voice-orb {'))
+ok('浮窗根元素禁止滚动', /overflow:\s*hidden/.test(floatBlock) && !/overflow:\s*visible/.test(floatBlock))
+ok('滚动条双保险隐藏', /::-webkit-scrollbar[\s\S]*display:\s*none/.test(css))
+ok('小球层收缩宽度避免右溢出', /\.voice-float \.voice-dock \{[\s\S]*?width:\s*max-content/.test(css))
+ok('小球态气泡贴窗底而非右移出窗', /\.voice-float \.voice-bubble \{[\s\S]*?position:\s*fixed[\s\S]*?left:\s*6px/.test(css))
+ok('展开态 body 同步窗口尺寸', /html\.voice-float-expanded body\.voice-float \{ width: 430px; height: 350px; \}/.test(css))
+ok('详情卡 border-box 且收窄 right', /\.voice-detail \{[\s\S]*?right:\s*118px[\s\S]*?box-sizing:\s*border-box/.test(css))
 
 console.log(`\n${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

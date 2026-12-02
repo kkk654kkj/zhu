@@ -502,6 +502,10 @@ function createWindow() {
     // 这里的 quitting 只用来阻止歌词窗口把 enabled 改成 false，下次启动仍能恢复。
     quitting = true
     DLYW.closeLyricWindow()
+    // v2.8.87：语音挂件也必须一起收 —— 只留它悬空时 window-all-closed 不触发，
+    // 点 × 关不掉进程，用户只能去托盘「退出」。quitting 已置位，
+    // 浮窗 closed 回调不会把 floating 写成 false，下次启动照旧恢复挂件。
+    VOICEW.closeVoiceWindow()
   })
 
   win.webContents.setWindowOpenHandler(({ url }) => {
