@@ -11,6 +11,9 @@ let closing = false
 let reopen = false
 let onStateChange = null
 let getPlayback = null
+/** v2.8.87：窗口当前是否处于「展开详情」态，以及小球态的实测尺寸（Windows 会把 132 撑到 135） */
+let expandedNow = false
+let smallSize = { width: 132, height: 132 }
 
 /** 主进程注入状态回写与播放信息读取，避免语音窗口模块反向依赖 main.js。 */
 function initVoiceWindow(options) {
@@ -51,10 +54,19 @@ function createVoiceWindow(isTestHidden) {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: false,
+      // v2.8.87：挂件常驻后台，关掉节流，缩放/进度更新不被隐藏窗口的降频拖住
+      backgroundThrottling: false
     }
   })
   win.setAlwaysOnTop(true, 'floating')
+  // v2.8.87：记下小球态的真实尺寸（Windows 最小窗口宽度会把 132 顶到 135），
+  // 收起详情时按这个尺寸还原，避免每次展开/收起都缩水几像素。
+  expandedNow = false
+  try {
+    const b = win.getBounds()
+    smallSize = { width: b.width, height: b.height }
+  } catch (err) { /* 拿不到就沿用默认值 */ }
   win.webContents.on('did-finish-load', () => {
     // 浮窗可能晚于主窗口启动；加载完成立即补发当前播放信息，避免详情卡空白。
     if (!getPlayback || !win || win.isDestroyed()) return
@@ -64,6 +76,7 @@ function createVoiceWindow(isTestHidden) {
   win.loadFile(path.join(__dirname, '..', 'renderer', 'voice-widget.html'))
   win.on('closed', () => {
     win = null
+    expandedNow = false
     if (isTestHidden()) { /* 测试态不显示 */ }
     // v2.8.85：closeVoiceWindow() 置的 closing 必须在这里复位——旧代码只在
     // 「成功新建窗口」时复位 closed 早退路径够不着它，导致关过一次之后再开
@@ -93,20 +106,26 @@ function sendToVoiceWindow(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload)
 }
 
-/** 小球默认 132×132；展开详情时扩大透明窗口，收起时保持小球屏幕位置不变。 */
+/** 小球默认 132×132；展开详情时扩大透明窗口，收起时保持小球屏幕位置不变。
+ * v2.8.87：原来靠 `bounds.width > 132` 猜当前状态——Windows 对无边框窗口有最小宽度
+ * （实测内容宽 135），这个判据恒为真，展开时直接早退、窗口永远不放大，详情卡被裁在 135 里。
+ * 改为显式记录展开状态，并用创建后实测的小球尺寸还原。 */
 function resizeVoiceWindow(expanded) {
   if (!win || win.isDestroyed()) return false
-  const small = 132
-  const bounds = win.getBounds()
   const open = !!expanded
-  if (open === (bounds.width > small)) return true
-  const size = open ? { width: 430, height: 350 } : { width: small, height: small }
+  if (open === expandedNow) return true
+  const bounds = win.getBounds()
+  const size = open
+    ? { width: 430, height: 350 }
+    : { width: smallSize.width, height: smallSize.height }
   const area = screen.getDisplayNearestPoint({ x: bounds.x, y: bounds.y }).workArea
   const anchorX = bounds.x + (open ? bounds.width - 38 : 46)
   const anchorY = bounds.y + (open ? bounds.height - 38 : 46)
   const x = Math.max(area.x, Math.min(area.x + area.width - size.width, anchorX - size.width + 38))
   const y = Math.max(area.y, Math.min(area.y + area.height - size.height, anchorY - size.height + 38))
   win.setBounds({ x: Math.round(x), y: Math.round(y), width: size.width, height: size.height })
+  expandedNow = open
+  if (!open) smallSize = { width: size.width, height: size.height }
   return true
 }
 

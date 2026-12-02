@@ -73,7 +73,8 @@ ok('浮窗根元素禁止滚动', /overflow:\s*hidden/.test(floatBlock) && !/ove
 ok('滚动条双保险隐藏', /::-webkit-scrollbar[\s\S]*display:\s*none/.test(css))
 ok('小球层收缩宽度避免右溢出', /\.voice-float \.voice-dock \{[\s\S]*?width:\s*max-content/.test(css))
 ok('小球态气泡贴窗底而非右移出窗', /\.voice-float \.voice-bubble \{[\s\S]*?position:\s*fixed[\s\S]*?left:\s*6px/.test(css))
-ok('展开态 body 同步窗口尺寸', /html\.voice-float-expanded body\.voice-float \{ width: 430px; height: 350px; \}/.test(css))
+ok('浮窗铺满真实视口（不再写死 132）', /html\.voice-float, body\.voice-float \{[\s\S]*?width:\s*100%[\s\S]*?height:\s*100%/.test(css))
+ok('展开/收起按显式状态判断', /if \(open === expandedNow\) return true/.test(vw) && /smallSize = \{ width: b\.width, height: b\.height \}/.test(vw))
 ok('详情卡 border-box 且收窄 right', /\.voice-detail \{[\s\S]*?right:\s*118px[\s\S]*?box-sizing:\s*border-box/.test(css))
 
 console.log(`\n${pass} passed, ${fail} failed`)

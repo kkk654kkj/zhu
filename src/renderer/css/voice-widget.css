@@ -184,8 +184,10 @@
  * 旧写法 overflow:visible 让根元素回退成 auto，内容一溢出就同时长出竖向+横向两条。 */
 html.voice-float, body.voice-float {
   margin: 0;
-  width: 132px;
-  height: 132px;
+  /* v2.8.87：铺满真实视口，不再写死 132 —— Windows 会把无边框窗口的最小宽度顶到 135，
+   * 写死 132 会让页面比窗口小一圈，也容易和窗口尺寸对不上。 */
+  width: 100%;
+  height: 100%;
   overflow: hidden;
   background: transparent;
   color: var(--voice-fg);
@@ -231,11 +233,8 @@ body.voice-float::-webkit-scrollbar { width: 0; height: 0; display: none; }
   width: 250px;
 }
 
-/* v2.8.86：小球默认保持 132×132；点击后扩大透明窗口显示详情卡。
- * v2.8.87：body 一并撑到窗口尺寸——旧规则只改 html，body 还是 132×132，
- * 展开后小球会被算到 (-20,-20)、详情卡整块跑到窗口左外侧。 */
-html.voice-float-expanded, body.voice-float-expanded { width: 430px; height: 350px; }
-html.voice-float-expanded body.voice-float { width: 430px; height: 350px; }
+/* v2.8.86：小球态保持小窗；点击后由主进程把窗口放大到 430×350 显示详情卡。
+ * v2.8.87：根元素改用 100% 视口尺寸，展开只切换定位与气泡位置，不再写死宽高。 */
 .voice-float-expanded .voice-dock { left: auto; right: 20px; top: auto; bottom: 20px; }
 .voice-float-expanded .voice-bubble {
   top: 12px;
