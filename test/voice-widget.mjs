@@ -75,6 +75,7 @@ ok('小球层收缩宽度避免右溢出', /\.voice-float \.voice-dock \{[\s\S]*
 ok('小球态气泡贴窗底而非右移出窗', /\.voice-float \.voice-bubble \{[\s\S]*?position:\s*fixed[\s\S]*?left:\s*6px/.test(css))
 ok('浮窗铺满真实视口（不再写死 132）', /html\.voice-float, body\.voice-float \{[\s\S]*?width:\s*100%[\s\S]*?height:\s*100%/.test(css))
 ok('展开/收起按显式状态判断', /if \(open === expandedNow\) return true/.test(vw) && /smallSize = \{ width: b\.width, height: b\.height \}/.test(vw))
+ok('展开/收起以小球屏幕坐标为锚点（旧公式会瞬移）', /const ORB_SIZE = 92/.test(vw) && /const orbX = open \? bounds\.x \+ SMALL_INSET/.test(vw) && !/bounds\.width - 38/.test(vw))
 ok('详情卡 border-box 且收窄 right', /\.voice-detail \{[\s\S]*?right:\s*118px[\s\S]*?box-sizing:\s*border-box/.test(css))
 
 console.log(`\n${pass} passed, ${fail} failed`)

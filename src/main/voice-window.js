@@ -109,7 +109,13 @@ function sendToVoiceWindow(channel, payload) {
 /** 小球默认 132×132；展开详情时扩大透明窗口，收起时保持小球屏幕位置不变。
  * v2.8.87：原来靠 `bounds.width > 132` 猜当前状态——Windows 对无边框窗口有最小宽度
  * （实测内容宽 135），这个判据恒为真，展开时直接早退、窗口永远不放大，详情卡被裁在 135 里。
- * 改为显式记录展开状态，并用创建后实测的小球尺寸还原。 */
+ * 改为显式记录展开状态，并用创建后实测的小球尺寸还原。
+ * 另：锚点必须按「小球在图里的位置」算——小球态是 18px 内边距，展开态是右下 20px 内边距，
+ * 旧公式用固定的 46/38 换算，收起时会整体偏出约 50px，表现就是挂件瞬移。 */
+const ORB_SIZE = 92      // .voice-float .voice-orb 的尺寸
+const SMALL_INSET = 18   // 小球态：小球距窗口左上 18px
+const LARGE_INSET = 20   // 展开态：小球距窗口右下 20px
+
 function resizeVoiceWindow(expanded) {
   if (!win || win.isDestroyed()) return false
   const open = !!expanded
@@ -119,10 +125,13 @@ function resizeVoiceWindow(expanded) {
     ? { width: 430, height: 350 }
     : { width: smallSize.width, height: smallSize.height }
   const area = screen.getDisplayNearestPoint({ x: bounds.x, y: bounds.y }).workArea
-  const anchorX = bounds.x + (open ? bounds.width - 38 : 46)
-  const anchorY = bounds.y + (open ? bounds.height - 38 : 46)
-  const x = Math.max(area.x, Math.min(area.x + area.width - size.width, anchorX - size.width + 38))
-  const y = Math.max(area.y, Math.min(area.y + area.height - size.height, anchorY - size.height + 38))
+  // 先取小球左上角的屏幕坐标，再按目标窗口算出窗口原点 —— 两种状态小球原地不动
+  const orbX = open ? bounds.x + SMALL_INSET : bounds.x + bounds.width - LARGE_INSET - ORB_SIZE
+  const orbY = open ? bounds.y + SMALL_INSET : bounds.y + bounds.height - LARGE_INSET - ORB_SIZE
+  const offX = open ? size.width - LARGE_INSET - ORB_SIZE : SMALL_INSET
+  const offY = open ? size.height - LARGE_INSET - ORB_SIZE : SMALL_INSET
+  const x = Math.max(area.x, Math.min(area.x + area.width - size.width, orbX - offX))
+  const y = Math.max(area.y, Math.min(area.y + area.height - size.height, orbY - offY))
   win.setBounds({ x: Math.round(x), y: Math.round(y), width: size.width, height: size.height })
   expandedNow = open
   if (!open) smallSize = { width: size.width, height: size.height }
