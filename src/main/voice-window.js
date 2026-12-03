@@ -151,23 +151,41 @@ let dragOrigin = null
 function beginVoiceDrag(cursorX, cursorY) {
   if (!win || win.isDestroyed()) return false
   const b = win.getBounds()
-  dragOrigin = { cx: Number(cursorX) || 0, cy: Number(cursorY) || 0, x: b.x, y: b.y, w: b.width, h: b.height }
+  dragOrigin = {
+    cx: Number(cursorX) || 0,
+    cy: Number(cursorY) || 0,
+    x: b.x,
+    y: b.y,
+    w: b.width,
+    h: b.height,
+    lastX: b.x,
+    lastY: b.y,
+    area: screen.getDisplayNearestPoint({ x: b.x + Math.round(b.width / 2), y: b.y + Math.round(b.height / 2) }).workArea
+  }
   return true
 }
 
 function moveVoiceDrag(cursorX, cursorY) {
   if (!win || win.isDestroyed()) return false
-  if (!dragOrigin) return false
-  const rawX = dragOrigin.x + ((Number(cursorX) || 0) - dragOrigin.cx)
-  const rawY = dragOrigin.y + ((Number(cursorY) || 0) - dragOrigin.cy)
-  // 按「目标位置」选显示器：否则多屏时会被起始屏的 workArea 夹住，拖不到另一块屏
-  const area = screen.getDisplayNearestPoint({
-    x: Math.round(rawX + dragOrigin.w / 2),
-    y: Math.round(rawY + dragOrigin.h / 2)
-  }).workArea
-  const nx = Math.min(area.x + area.width - 40, Math.max(area.x - dragOrigin.w + 40, Math.round(rawX)))
-  const ny = Math.min(area.y + area.height - 40, Math.max(area.y - dragOrigin.h + 40, Math.round(rawY)))
-  win.setBounds({ x: nx, y: ny, width: dragOrigin.w, height: dragOrigin.h })
+  const st = dragOrigin
+  if (!st) return false
+  const rawX = st.x + ((Number(cursorX) || 0) - st.cx)
+  const rawY = st.y + ((Number(cursorY) || 0) - st.cy)
+  // 按「目标位置」选显示器，但只在真的越出当前 workArea 时才重算 —— 每帧调一次没必要
+  const midX = Math.round(rawX + st.w / 2)
+  const midY = Math.round(rawY + st.h / 2)
+  if (midX < st.area.x || midY < st.area.y ||
+      midX >= st.area.x + st.area.width || midY >= st.area.y + st.area.height) {
+    st.area = screen.getDisplayNearestPoint({ x: midX, y: midY }).workArea
+  }
+  const area = st.area
+  const nx = Math.min(area.x + area.width - 40, Math.max(area.x - st.w + 40, Math.round(rawX)))
+  const ny = Math.min(area.y + area.height - 40, Math.max(area.y - st.h + 40, Math.round(rawY)))
+  // 位置没变就别再敲窗口（拖到边界时会连着几十帧都停在同一处）
+  if (nx === st.lastX && ny === st.lastY) return true
+  st.lastX = nx
+  st.lastY = ny
+  win.setBounds({ x: nx, y: ny, width: st.w, height: st.h })
   return true
 }
 

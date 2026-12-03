@@ -355,12 +355,60 @@
         sy: e.screenY,
         left: rect ? rect.left : 0,
         top: rect ? rect.top : 0,
-        moved: 0
+        w: rect ? rect.width : 56,
+        h: rect ? rect.height : 56,
+        moved: 0,
+        dx: 0,
+        dy: 0,
+        raf: 0,
+        pending: null,
+        limit: null
       }
-      // v2.8.87：浮窗拖动交给主进程记忆「光标—窗口原点」的差值，避免逐帧累加偏差
+      // v2.8.87：主界面拖动把边界一次算好，拖动期间只写 transform，不再每帧读 offsetWidth/innerWidth
+      if (!isFloat && rect) {
+        var maxL = Math.max(4, window.innerWidth - rect.width - 4)
+        var maxT = Math.max(4, window.innerHeight - rect.height - 4)
+        dragState.limit = {
+          minX: 4 - rect.left,
+          maxX: maxL - rect.left,
+          minY: 4 - rect.top,
+          maxY: maxT - rect.top
+        }
+      }
+      // 浮窗拖动交给主进程记忆「光标—窗口原点」的差值，避免逐帧累加偏差
       if (isFloat) api.voiceDragStart(e.screenX, e.screenY).catch(function () {})
       try { orb.setPointerCapture(e.pointerId) } catch (_) {}
     })
+
+    /** 主界面拖动的位移（夹在窗口内），拖动与松手共用同一套算法 */
+    function dragDelta(st, px, py) {
+      var dx = px - st.sx
+      var dy = py - st.sy
+      if (st.limit) {
+        dx = Math.min(st.limit.maxX, Math.max(st.limit.minX, dx))
+        dy = Math.min(st.limit.maxY, Math.max(st.limit.minY, dy))
+      }
+      return { dx: dx, dy: dy }
+    }
+
+    /** 指针事件可能 200~1000Hz，合并到一帧只处理一次，避免主进程/布局被刷爆 */
+    function flushDrag() {
+      var st = dragState
+      if (!st) return
+      st.raf = 0
+      var p = st.pending
+      if (!p) return
+      st.pending = null
+      if (isFloat) {
+        // 传绝对坐标：主进程按按下点反推窗口原点，125% 缩放下也不会越拖越偏、越拖越大
+        api.voiceDragMove(p.x, p.y).catch(function () {})
+        return
+      }
+      var d = dragDelta(st, p.x, p.y)
+      st.dx = d.dx
+      st.dy = d.dy
+      if (dock) dock.style.transform = 'translate3d(' + d.dx + 'px,' + d.dy + 'px,0)'
+    }
 
     orb.addEventListener('pointermove', function (e) {
       if (!dragState) return
@@ -373,35 +421,45 @@
       if (dragState.moved > 4 && !orb.classList.contains('is-dragging')) {
         orb.classList.add('is-dragging')
         orb.classList.remove('is-pressed')
+        if (!isFloat && dock) dock.style.willChange = 'transform'
       }
       if (!orb.classList.contains('is-dragging')) return
-      if (isFloat) {
-        // 传绝对坐标：主进程按按下点反推窗口原点，125% 缩放下也不会越拖越偏、越拖越大
-        api.voiceDragMove(e.screenX, e.screenY).catch(function () {})
-      } else {
-        var totalX = e.screenX - dragState.sx
-        var totalY = e.screenY - dragState.sy
-        dockApply(dockClamp(dragState.left + totalX, dragState.top + totalY), false)
-      }
+      dragState.pending = { x: e.screenX, y: e.screenY }
+      if (!dragState.raf) dragState.raf = requestAnimationFrame(flushDrag)
     })
 
     function endPress(e) {
       var dragged = orb.classList.contains('is-dragging')
+      var st = dragState
       orb.classList.remove('is-pressed')
       orb.classList.remove('is-dragging')
       dragState = null
+      if (st && st.raf) { cancelAnimationFrame(st.raf); st.raf = 0 }
+      // 最后一帧可能还没跑：松手前把最新指针位置补上，避免停在上一帧的位置
+      if (st && st.pending) {
+        if (isFloat) api.voiceDragMove(st.pending.x, st.pending.y).catch(function () {})
+        else {
+          var last = dragDelta(st, st.pending.x, st.pending.y)
+          st.dx = last.dx
+          st.dy = last.dy
+        }
+        st.pending = null
+      }
       if (isFloat) api.voiceDragEnd().catch(function () {})
       if (e) { try { orb.releasePointerCapture(e.pointerId) } catch (_) {} }
       if (dragged) {
         suppressClick = true // 拖完不要当点击（否则会误触发「在听」）
-        if (!isFloat && dock) {
+        if (!isFloat && dock && st) {
+          // 拖动期间只动了 transform，松手才落到 left/top 并存盘
+          dock.style.willChange = ''
+          dock.style.transform = ''
+          var left = st.left + (st.dx || 0)
+          var top = st.top + (st.dy || 0)
           // 贴边吸附：离左/右边缘 24px 以内就吸过去，避免半个球挂在窗口外
-          var r = dock.getBoundingClientRect()
-          var left = r.left
           var edge = 24
           if (left < edge) left = 4
-          else if (left + r.width > window.innerWidth - edge) left = window.innerWidth - r.width - 4
-          dockApply(dockClamp(left, r.top), true)
+          else if (left + st.w > window.innerWidth - edge) left = window.innerWidth - st.w - 4
+          dockApply(dockClamp(left, top), true)
         }
         return
       }

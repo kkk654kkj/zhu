@@ -1158,12 +1158,13 @@ function main() {
       /@keyframes voice-drag-wobble/.test(css71) &&
       /\.voice-orb\.is-pressed/.test(css71) &&
       /\.voice-orb\.is-dragging/.test(css71))
-    ok('v2.8.83：主界面小球可拖动（left/top + localStorage + 贴边吸附 + 复位按钮）',
+    ok('v2.8.83/2.8.87：主界面小球可拖动（拖动走 transform，松手落 left/top + localStorage + 贴边吸附）',
       /function dockApply\(pos, save\)/.test(widget71) &&
       /localStorage\.setItem\(DOCK_KEY/.test(widget71) &&
       /function dockRestore\(\)/.test(widget71) &&
       /window\.LxVoiceDockReset = dockReset/.test(widget71) &&
-      /dockApply\(dockClamp\(dragState\.left \+ totalX/.test(widget71) &&
+      /dock\.style\.transform = 'translate3d\('/.test(widget71) &&
+      /dockApply\(dockClamp\(left, top\), true\)/.test(widget71) &&
       /id="voiceDockReset"/.test(read('src/renderer/index.html')) &&
       /\.voice-reset \{/.test(css71))
     ok('v2.8.81/2.8.87：浮窗拖动走 IPC（光标绝对坐标，按下/移动/抬起三段）',
@@ -1172,7 +1173,8 @@ function main() {
       /function beginVoiceDrag\(cursorX, cursorY\)/.test(read('src/main/voice-window.js')) &&
       /function moveVoiceDrag\(cursorX, cursorY\)/.test(read('src/main/voice-window.js')) &&
       /orb\.addEventListener\('pointerdown'/.test(widget71) &&
-      /api\.voiceDragMove\(e\.screenX, e\.screenY\)/.test(widget71) &&
+      /api\.voiceDragMove\(p\.x, p\.y\)/.test(widget71) &&
+      /requestAnimationFrame\(flushDrag\)/.test(widget71) &&
       /api\.voiceDragEnd\(\)/.test(widget71) &&
       /suppressClick = true/.test(widget71))
     ok('v2.8.80：语音点歌走主进程拼音打分（同音错字也能中），文件名先清洗',
