@@ -139,25 +139,49 @@ function resizeVoiceWindow(expanded) {
 }
 
 /**
- * v2.8.81：按位移量挪浮窗（渲染层按下小球拖动时调用）。
- * 不用 -webkit-app-region: drag —— 那样拿不到拖动事件，也就没法给「拖动中」的视觉反馈。
- * @param {number} dx
- * @param {number} dy
+ * v2.8.87：拖动改成「绝对光标坐标 + 固定尺寸」。
+ * 旧写法每帧把 dx/dy 累加到 getPosition() 上：125% 缩放下 DIP 取整会逐帧丢零点几像素，
+ * 越拖越偏；而且 setPosition 在小数缩放的无边框窗上会顺手把高度改大 1px（实测 136→140），
+ * 表现就是「拖着拖着挂件变大/跟不上手」。
+ * 现在由主进程记住「按下时光标与窗口原点的差」，每帧用光标绝对坐标反推窗口原点，
+ * 并用 setBounds 锁死宽高，误差不累积。
  */
-function moveVoiceWindow(dx, dy) {
+let dragOrigin = null
+
+function beginVoiceDrag(cursorX, cursorY) {
   if (!win || win.isDestroyed()) return false
-  const [x, y] = win.getPosition()
-  const area = screen.getDisplayNearestPoint({ x, y }).workArea
-  const nx = Math.min(area.x + area.width - 40, Math.max(area.x - win.getBounds().width + 40, x + Math.round(dx)))
-  const ny = Math.min(area.y + area.height - 40, Math.max(area.y - win.getBounds().height + 40, y + Math.round(dy)))
-  win.setPosition(nx, ny)
+  const b = win.getBounds()
+  dragOrigin = { cx: Number(cursorX) || 0, cy: Number(cursorY) || 0, x: b.x, y: b.y, w: b.width, h: b.height }
+  return true
+}
+
+function moveVoiceDrag(cursorX, cursorY) {
+  if (!win || win.isDestroyed()) return false
+  if (!dragOrigin) return false
+  const rawX = dragOrigin.x + ((Number(cursorX) || 0) - dragOrigin.cx)
+  const rawY = dragOrigin.y + ((Number(cursorY) || 0) - dragOrigin.cy)
+  // 按「目标位置」选显示器：否则多屏时会被起始屏的 workArea 夹住，拖不到另一块屏
+  const area = screen.getDisplayNearestPoint({
+    x: Math.round(rawX + dragOrigin.w / 2),
+    y: Math.round(rawY + dragOrigin.h / 2)
+  }).workArea
+  const nx = Math.min(area.x + area.width - 40, Math.max(area.x - dragOrigin.w + 40, Math.round(rawX)))
+  const ny = Math.min(area.y + area.height - 40, Math.max(area.y - dragOrigin.h + 40, Math.round(rawY)))
+  win.setBounds({ x: nx, y: ny, width: dragOrigin.w, height: dragOrigin.h })
+  return true
+}
+
+function endVoiceDrag() {
+  dragOrigin = null
   return true
 }
 
 module.exports = {
   initVoiceWindow,
   createVoiceWindow,
-  moveVoiceWindow,
+  beginVoiceDrag,
+  moveVoiceDrag,
+  endVoiceDrag,
   resizeVoiceWindow,
   closeVoiceWindow,
   isVoiceWindowOpen,

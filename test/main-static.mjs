@@ -1166,12 +1166,14 @@ function main() {
       /dockApply\(dockClamp\(dragState\.left \+ totalX/.test(widget71) &&
       /id="voiceDockReset"/.test(read('src/renderer/index.html')) &&
       /\.voice-reset \{/.test(css71))
-    ok('v2.8.81：浮窗拖动走 IPC（按下小球即可拖，松手不当点击）',
-      /ipcMain\.handle\('voice:moveFloat'/.test(read('src/main/main.js')) &&
-      /voiceMoveFloat: \(dx, dy\) => invoke\('voice:moveFloat', dx, dy\)/.test(read('src/main/preload.js')) &&
-      /function moveVoiceWindow\(dx, dy\)/.test(read('src/main/voice-window.js')) &&
+    ok('v2.8.81/2.8.87：浮窗拖动走 IPC（光标绝对坐标，按下/移动/抬起三段）',
+      /ipcMain\.handle\('voice:dragStart'/.test(read('src/main/main.js')) &&
+      /voiceDragStart: \(cx, cy\) => invoke\('voice:dragStart', cx, cy\)/.test(read('src/main/preload.js')) &&
+      /function beginVoiceDrag\(cursorX, cursorY\)/.test(read('src/main/voice-window.js')) &&
+      /function moveVoiceDrag\(cursorX, cursorY\)/.test(read('src/main/voice-window.js')) &&
       /orb\.addEventListener\('pointerdown'/.test(widget71) &&
-      /api\.voiceMoveFloat\(dx, dy\)/.test(widget71) &&
+      /api\.voiceDragMove\(e\.screenX, e\.screenY\)/.test(widget71) &&
+      /api\.voiceDragEnd\(\)/.test(widget71) &&
       /suppressClick = true/.test(widget71))
     ok('v2.8.80：语音点歌走主进程拼音打分（同音错字也能中），文件名先清洗',
       /function findSong\(tracks, query, limit = 3\)/.test(read('src/main/library.js')) &&

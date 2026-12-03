@@ -1969,11 +1969,16 @@ function registerDlyricIpc() {
     voiceEngine.status(voiceEngine.ready ? 'ready' : (voiceEngine.enabled ? 'loading' : 'off'))
     return nextVoice
   })
-  // v2.8.81：浮窗拖动（渲染层按着小球拖，把位移量送上来）
-  ipcMain.handle('voice:moveFloat', (event, dx, dy) => {
+  // v2.8.87：浮窗拖动改为「按下/移动/抬起」三段式，传光标绝对坐标（旧版传 dx/dy 会累加取整误差）
+  ipcMain.handle('voice:dragStart', (event, cx, cy) => {
     if (!VOICEW.isVoiceWindowOpen()) return false
-    return VOICEW.moveVoiceWindow(Number(dx) || 0, Number(dy) || 0)
+    return VOICEW.beginVoiceDrag(Number(cx) || 0, Number(cy) || 0)
   })
+  ipcMain.handle('voice:dragMove', (event, cx, cy) => {
+    if (!VOICEW.isVoiceWindowOpen()) return false
+    return VOICEW.moveVoiceDrag(Number(cx) || 0, Number(cy) || 0)
+  })
+  ipcMain.handle('voice:dragEnd', () => VOICEW.endVoiceDrag())
   ipcMain.handle('voice:resizeFloat', (event, expanded) => {
     if (!VOICEW.isVoiceWindowOpen()) return false
     return VOICEW.resizeVoiceWindow(!!expanded)

@@ -357,6 +357,8 @@
         top: rect ? rect.top : 0,
         moved: 0
       }
+      // v2.8.87：浮窗拖动交给主进程记忆「光标—窗口原点」的差值，避免逐帧累加偏差
+      if (isFloat) api.voiceDragStart(e.screenX, e.screenY).catch(function () {})
       try { orb.setPointerCapture(e.pointerId) } catch (_) {}
     })
 
@@ -374,7 +376,8 @@
       }
       if (!orb.classList.contains('is-dragging')) return
       if (isFloat) {
-        api.voiceMoveFloat(dx, dy).catch(function () {})
+        // 传绝对坐标：主进程按按下点反推窗口原点，125% 缩放下也不会越拖越偏、越拖越大
+        api.voiceDragMove(e.screenX, e.screenY).catch(function () {})
       } else {
         var totalX = e.screenX - dragState.sx
         var totalY = e.screenY - dragState.sy
@@ -387,6 +390,7 @@
       orb.classList.remove('is-pressed')
       orb.classList.remove('is-dragging')
       dragState = null
+      if (isFloat) api.voiceDragEnd().catch(function () {})
       if (e) { try { orb.releasePointerCapture(e.pointerId) } catch (_) {} }
       if (dragged) {
         suppressClick = true // 拖完不要当点击（否则会误触发「在听」）

@@ -212,8 +212,10 @@ contextBridge.exposeInMainWorld('api', {
   voiceClickTalk: () => invoke('voice:clickTalk'),
   voicePatch: (patch) => invoke('voice:patch', patch),
   voiceOpenFloating: () => invoke('voice:openFloating'),
-  // v2.8.81：拖动浮窗（相对位移）
-  voiceMoveFloat: (dx, dy) => invoke('voice:moveFloat', dx, dy),
+  // v2.8.87：拖动浮窗（光标绝对坐标，主进程按按下点反推窗口原点）
+  voiceDragStart: (cx, cy) => invoke('voice:dragStart', cx, cy),
+  voiceDragMove: (cx, cy) => invoke('voice:dragMove', cx, cy),
+  voiceDragEnd: () => invoke('voice:dragEnd'),
   voiceResizeFloat: (expanded) => invoke('voice:resizeFloat', expanded),
   voiceCloseFloating: () => invoke('voice:closeFloating'),
   voiceIsFloatingOpen: () => invoke('voice:isFloatingOpen'),
