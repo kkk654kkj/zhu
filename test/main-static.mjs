@@ -1131,8 +1131,15 @@ function main() {
     ok('v2.8.76：指令窗噪声闸门（喊完猪之后只留人声，杂音压掉）',
       /applyGate\(wav\) \{/.test(engine71) &&
       /const merged = this\.applyGate\(this\.mergeChunks\(chunks\)\)/.test(engine71) &&
-      /\[voice\] gate keep=/.test(engine71) &&
+      /\[voice\] soft gate keep=/.test(engine71) &&
       /case 'unknown': label = '没听清，再说一次'/.test(read('src/renderer/js/voice-widget.js')))
+    ok('v2.8.89：离线小模型 + 软声学前端 + 上下文消歧',
+      /VOICE_MODEL\.confident\(text\)/.test(engine71) &&
+      /VOICE_FILTER\.prepareCommandAudio/.test(engine71) &&
+      /this\.applyContext\(intent\)/.test(engine71) &&
+      /getContext:\s*\(/.test(read('src/main/main.js')) &&
+      /recentActions: voiceRecentActions\.slice\(\)/.test(read('src/main/main.js')) &&
+      fs.existsSync(path.join(ROOT, 'src/assets/voice/intent/intent-model.json')))
     ok('v2.8.77/2.8.78：多流错位唤醒 + 兜底 180ms 起收',
       /const KWS_STAGGERS = \[0, 120, 240, 360\]/.test(engine71) &&
       /this\.kwsStreams = streams/.test(engine71) &&
