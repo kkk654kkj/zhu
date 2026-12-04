@@ -2453,6 +2453,8 @@ if (gotLock) cleanChromiumCache().catch(() => {})
       app,
       log: logLine,
       getSettings: () => store.get().settings,
+      // v2.8.88：点歌结果回来后再用本地曲库核一次（library 在下面才创建，这里用惰性引用）。
+      findSong: (q) => (library && typeof library.findSong === 'function' ? library.findSong(String(q || ''), 3) : null),
       emit: (channel, payload) => {
         sendToRenderer(channel, payload)
         VOICEW.sendToVoiceWindow(channel, payload)

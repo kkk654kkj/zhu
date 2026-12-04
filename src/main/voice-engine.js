@@ -66,6 +66,8 @@ class VoiceEngine {
     this.app = opts.app
     this.emit = typeof opts.emit === 'function' ? opts.emit : () => {}
     this.getSettings = typeof opts.getSettings === 'function' ? opts.getSettings : () => ({})
+    // v2.8.88：曲库二次核对。返回 null=曲库未就绪（不拦），数组=按相似度排序的候选。
+    this.findSong = typeof opts.findSong === 'function' ? opts.findSong : null
     this.log = typeof opts.log === 'function' ? opts.log : () => {}
     this.sherpa = null
     this.kws = null
@@ -118,8 +120,36 @@ class VoiceEngine {
       enabled: this.enabled,
       wakeEnabled: this.wakeEnabled,
       mode: this.mode,
+      // v2.8.88：只在指令窗压低播放音量；唤醒前不 duck，免得把环境音判成轻声。
+      duck: state === 'listening',
       error: this.error
     }, extra))
+  }
+
+  /**
+   * v2.8.88：执行前的二次核对。
+   *  ① strict 解析器只接受同音归一后的精确/高置信滑窗，歌词混句不再命中动作；
+   *  ② 点歌用本地曲库再查一遍：查得到就把 query 规整到库里的标题，查不到就不执行，
+   *     避免「播放情天」被拿去搜出一首不相干的歌。
+   */
+  resolveIntent(text) {
+    const intent = parseVoiceCommand(text, { strict: true })
+    if (intent.action !== 'playSong' || !this.findSong) return intent
+    const rawQuery = String(intent.query || '')
+    const query = rawQuery
+      .replace(/^(那个|嗯|啊|哎|请|帮我|给我)+/, '')
+      .replace(/(吧|啊|呀|哦|呢|嘛|啦|咯|的|了)+$/, '')
+      .trim()
+    if (!query) return Object.assign({}, intent, { action: 'unknown' })
+    let found = null
+    try { found = this.findSong(query) } catch { found = null }
+    if (found === null || !Array.isArray(found)) return intent // 曲库未就绪：沿用原查询，别拦
+    if (!found.length) return Object.assign({}, intent, { action: 'unknown', missSong: true })
+    const best = found[0] || {}
+    return Object.assign({}, intent, {
+      query: best.title || query,
+      match: { title: best.title || '', artist: best.artist || '', id: best.id || '' }
+    })
   }
 
   applySettings(s = {}) {
@@ -461,7 +491,7 @@ class VoiceEngine {
       }
       this.log('[voice] fb hit "' + text + '"')
       this.fbGap = FB_MIN_GAP_MS
-      const intent = parseVoiceCommand(text)
+      const intent = this.resolveIntent(text)
       this.log('[voice] fallback(' + text + ') → ' + intent.action)
       // 同一段里偷跑已经报过一次唤醒，收句时别再报第二遍
       const alreadyWoke = !!segStartAt && this.fbWokeSeg === segStartAt
@@ -629,7 +659,7 @@ class VoiceEngine {
       const merged = this.applyGate(this.mergeChunks(this.cmdChunks))
       const text = await this.decodeSamples(merged)
       if (!text || this.mode === 'idle' || this.mode !== mode) return
-      const intent = parseVoiceCommand(text)
+      const intent = this.resolveIntent(text)
       const exact = intent.how === 'exact' || intent.how === 'exact1'
       if (!exact) return
       if (!intent.action || intent.action === 'unknown' || intent.action === 'empty') return
@@ -673,7 +703,7 @@ class VoiceEngine {
         const merged = this.applyGate(this.mergeChunks(chunks))
         text = await this.decodeSamples(merged)
       }
-      const intent = pre ? pre.intent : parseVoiceCommand(text)
+      const intent = pre ? pre.intent : this.resolveIntent(text)
       this.log('[voice] ' + mode + ' → ' + JSON.stringify(text))
       this.emit('voice:recognized', { text, intent, source: mode })
     } catch (err) {
