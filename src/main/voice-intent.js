@@ -311,9 +311,11 @@ function strictHit(hit, body) {
 function extractSongQueryStrict(body) {
   const s = String(body || '')
   const m = s.match(/^(播放|来一首|来首|点歌|放一下|放首|我想听|我要听)(.+)$/)
-  if (m) return m[2]
-  const m2 = s.match(/^.{1,3}(播放|来一首|来首|点歌|我想听|我要听)(.{1,})$/)
-  return m2 ? m2[2] : ''
+  if (m && m[2].length >= 2) return m[2]
+  const m2 = s.match(/^(.{1,3}?)(播放|来一首|来首|点歌|我想听|我要听)(.{1,})$/)
+  // 「继续播放」是动作词，不是点歌；只剩一个字也不可能是歌名。
+  if (m2 && !/继续|接着/.test(m2[1]) && m2[3].length >= 2) return m2[3]
+  return ''
 }
 
 /**
