@@ -186,6 +186,8 @@ let quitting = false
 let activeScan = null
 /** v2.8.65：离线语音引擎（在 store 初始化后才实例化） */
 let voiceEngine = null
+/** v2.8.89：最近执行过的语音动作，给本地上下文消歧用（只留 8 条）。 */
+let voiceRecentActions = []
 /** 最近一次播放展示快照；浮窗加载完成时由 voice-window 补发。 */
 let voicePlayback = null
 
@@ -2455,7 +2457,20 @@ if (gotLock) cleanChromiumCache().catch(() => {})
       getSettings: () => store.get().settings,
       // v2.8.88：点歌结果回来后再用本地曲库核一次（library 在下面才创建，这里用惰性引用）。
       findSong: (q) => (library && typeof library.findSong === 'function' ? library.findSong(String(q || ''), 3) : null),
+      // v2.8.89：本地上下文，只用来约束小模型兜底；strict 精确命令不经过这里。
+      getContext: () => ({
+        playing: !!(voicePlayback && voicePlayback.playing),
+        current: voicePlayback && voicePlayback.track
+          ? { title: voicePlayback.track.title, artist: voicePlayback.track.artist }
+          : null,
+        visibleCount: library && typeof library.list === 'function' ? library.list().length : 0,
+        recentActions: voiceRecentActions.slice()
+      }),
       emit: (channel, payload) => {
+        if (channel === 'voice:recognized' && payload && payload.intent && payload.intent.action) {
+          voiceRecentActions.push(payload.intent.action)
+          if (voiceRecentActions.length > 8) voiceRecentActions.shift()
+        }
         sendToRenderer(channel, payload)
         VOICEW.sendToVoiceWindow(channel, payload)
       }
