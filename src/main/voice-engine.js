@@ -13,6 +13,8 @@
 const path = require('path')
 const { parseVoiceCommand, hasWakeWord, hasWakeLoose } = require('./voice-intent')
 const { VadTracker, SAMPLE_RATE } = require('./voice-vad')
+const VOICE_MODEL = require('./voice-classifier')
+const VOICE_FILTER = require('./voice-filter')
 
 const CMD_WINDOW_MS = 6000
 // v2.8.66：点挂件后用户常会先想一下再说，5 秒太紧（实测出现「没听清」）；放宽到 8 秒。
@@ -68,6 +70,8 @@ class VoiceEngine {
     this.getSettings = typeof opts.getSettings === 'function' ? opts.getSettings : () => ({})
     // v2.8.88：曲库二次核对。返回 null=曲库未就绪（不拦），数组=按相似度排序的候选。
     this.findSong = typeof opts.findSong === 'function' ? opts.findSong : null
+    // v2.8.89：本地上下文（播放状态 / 最近动作 / 曲目数），只约束小模型的低置信结果。
+    this.getContext = typeof opts.getContext === 'function' ? opts.getContext : null
     this.log = typeof opts.log === 'function' ? opts.log : () => {}
     this.sherpa = null
     this.kws = null
@@ -127,13 +131,29 @@ class VoiceEngine {
   }
 
   /**
-   * v2.8.88：执行前的二次核对。
-   *  ① strict 解析器只接受同音归一后的精确/高置信滑窗，歌词混句不再命中动作；
-   *  ② 点歌用本地曲库再查一遍：查得到就把 query 规整到库里的标题，查不到就不执行，
-   *     避免「播放情天」被拿去搜出一首不相干的歌。
+   * v2.8.88 + v2.8.89：执行前的二次核对。
+   *  ① strict 解析器只接受同音归一后的精确/高置信滑窗；
+   *  ② strict 拒识时用本地小模型兜底（纯离线，不联网不上传）；
+   *  ③ 小模型结果再过本地上下文闸门，只对低置信动作做约束；
+   *  ④ 点歌用本地曲库再查一遍，查得到就规整到库内标题，查不到就不执行。
    */
   resolveIntent(text) {
-    const intent = parseVoiceCommand(text, { strict: true })
+    let intent = parseVoiceCommand(text, { strict: true })
+    let fromModel = false
+    if ((intent.action === 'unknown' || intent.action === 'empty') && VOICE_MODEL) {
+      const guess = VOICE_MODEL.confident(text)
+      if (guess && guess.action !== 'playSong') {
+        intent = {
+          action: guess.action,
+          raw: text,
+          how: 'model',
+          model: { score: guess.score, margin: guess.margin }
+        }
+        fromModel = true
+      }
+    }
+    if (fromModel) intent = this.applyContext(intent)
+
     if (intent.action !== 'playSong' || !this.findSong) return intent
     const rawQuery = String(intent.query || '')
     const query = rawQuery
@@ -150,6 +170,22 @@ class VoiceEngine {
       query: best.title || query,
       match: { title: best.title || '', artist: best.artist || '', id: best.id || '' }
     })
+  }
+
+  /**
+   * v2.8.89：上下文消歧。只约束小模型兜底，strict 精确命中永远直通。
+   * 播放/暂停与当前状态矛盾时拒执行；空曲库时不猜切歌；最近动作可帮「继续/暂停」二选一。
+   */
+  applyContext(intent) {
+    if (!this.getContext) return intent
+    let ctx = {}
+    try { ctx = this.getContext() || {} } catch { return intent }
+    const recent = Array.isArray(ctx.recentActions) ? ctx.recentActions.slice(-3) : []
+    const unknown = Object.assign({}, intent, { action: 'unknown', contextReject: true })
+    if (intent.action === 'pause' && ctx.playing === false) return unknown
+    if (intent.action === 'play' && ctx.playing === true && recent[recent.length - 1] !== 'pause') return unknown
+    if ((intent.action === 'next' || intent.action === 'prev') && ctx.visibleCount === 0) return unknown
+    return Object.assign({}, intent, { context: { playing: !!ctx.playing, recent: recent } })
   }
 
   applySettings(s = {}) {
@@ -524,42 +560,24 @@ class VoiceEngine {
   }
 
   /**
-   * v2.8.76：指令窗降噪闸门——把明显低于人声的帧压掉（音乐残留 / 底噪 / 键盘声），
-   * 只留「喊了猪之后那几句」里的人声，识别就别再被杂音带跑。
-   * 压得太狠（超过 85% 都被压）时整段原样返回，宁可吵也别把小声说话的人掐死。
+   * v2.8.76 硬门 → v2.8.89 软前端：先高通去低频，再按噪声底给连续增益。
+   * 信噪比不够 / 整段太轻时直接跳过，不把人声砍掉。
    */
   applyGate(wav) {
     if (!wav || !wav.length) return wav
-    const FR = 320 // 20ms @ 16k
     let peak = 0
     for (let i = 0; i < wav.length; i++) {
       const a = wav[i] < 0 ? -wav[i] : wav[i]
       if (a > peak) peak = a
     }
-    // v2.8.79：信噪比不够时不闸。真机日志里 gate keep=18%~33%，等于把人声砍掉七成，
-    // 识别当然全是「唱一首 / thank you」这种。
     const floor = this.vad.noiseFloor || 0.006
     if (peak < Math.max(0.06, floor * 4)) {
       this.log('[voice] gate skip snr peak=' + peak.toFixed(3) + ' floor=' + floor.toFixed(3))
       return wav
     }
-    const thr = Math.max(0.01, floor * 1.2, peak * 0.12)
-    const out = new Float32Array(wav.length)
-    let kept = 0
-    for (let s = 0; s < wav.length; s += FR) {
-      const end = Math.min(s + FR, wav.length)
-      let sum = 0
-      for (let i = s; i < end; i++) sum += wav[i] * wav[i]
-      const rms = Math.sqrt(sum / Math.max(1, end - s))
-      const on = rms >= thr
-      if (on) kept += end - s
-      const g = on ? 1 : 0.15
-      for (let i = s; i < end; i++) out[i] = wav[i] * g
-    }
-    const ratio = kept / wav.length
-    if (ratio < 0.15) return wav
-    this.log('[voice] gate keep=' + Math.round(ratio * 100) + '%')
-    return out
+    const r = VOICE_FILTER.prepareCommandAudio(wav, floor)
+    this.log('[voice] soft gate keep=' + Math.round(r.ratio * 100) + '% gain=' + r.avgGain.toFixed(2))
+    return r.samples
   }
 
   /** 串行跑 ASR：兜底与指令窗共用同一条识别器，别并发 */
