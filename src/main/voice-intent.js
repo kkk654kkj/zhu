@@ -268,9 +268,9 @@ function matchActionInText(s) {
           if (d > 1) continue
           const score = d * 10 + (s.length - win.length)
           if (!best || score < best.score) {
-            best = { action: a.action, how: 'window', score, win, len: w.length, cands: [{ action: a.action, how: 'window', d: score }] }
+            best = { action: a.action, how: 'window', score, win, dist: d, slack: s.length - win.length, len: w.length, cands: [{ action: a.action, how: 'window', d: score, dist: d }] }
           } else if (score === best.score) {
-            best.cands.push({ action: a.action, how: 'window', d: score })
+            best.cands.push({ action: a.action, how: 'window', d: score, dist: d })
             if (best.action !== a.action) best.tied = true
           }
         }
@@ -281,16 +281,47 @@ function matchActionInText(s) {
   if (best.tied) {
     const picked = pickCandidate(best.cands || [], s)
     if (!picked) return null
-    return { action: picked.action, how: picked.how, win: best.win }
+    return { action: picked.action, how: picked.how, win: best.win, dist: best.dist, slack: best.slack }
   }
-  return { action: best.action, how: best.how, win: best.win }
+  return { action: best.action, how: best.how, win: best.win, dist: best.dist, slack: best.slack }
+}
+
+/**
+ * v2.8.88：严格模式给「唤醒后真要执行」用。
+ * 旧规则的编辑距离/滑窗太宽，放歌时歌词混进一句就能误命中「下一首 / 暂停」。
+ * 这里只放宽经过实测的同音家族（已由 HOMOPHONES 归一），对「差一个字 + 长句滑窗」一律拒绝。
+ */
+function strictHit(hit, body) {
+  if (!hit) return null
+  if (hit.how === 'exact' || hit.how === 'exact1') return hit
+  // 同音家族已由 HOMOPHONES 归一成 exact；剩下的「差一个字」一律不猜，歌词/闲聊最容易在这里误中。
+  if (hit.how === 'fuzzy') return null
+  if (hit.how === 'window') {
+    const len = (hit.win || '').length
+    const dist = hit.dist == null ? 1 : hit.dist
+    const slack = hit.slack == null ? 0 : hit.slack
+    if (dist === 0 && len >= 2) return hit
+    if (dist === 1 && len >= 3 && slack <= 1) return hit
+    return null
+  }
+  return hit
+}
+
+/** 严格模式从整句里找点歌槽位：允许前面最多 3 个语气/礼貌字，但必须给出歌名。 */
+function extractSongQueryStrict(body) {
+  const s = String(body || '')
+  const m = s.match(/^(播放|来一首|来首|点歌|放一下|放首|我想听|我要听)(.+)$/)
+  if (m) return m[2]
+  const m2 = s.match(/^.{1,3}(播放|来一首|来首|点歌|我想听|我要听)(.{1,})$/)
+  return m2 ? m2[2] : ''
 }
 
 /**
  * @param {string} text 识别出的原始文本
+ * @param {{strict?:boolean}} [opts] strict=true 时只接受高置信动作，避免杂音带偏
  * @returns {{action:string, value?:any, query?:string, raw:string, how?:string}}
  */
-function parseVoiceCommand(text) {
+function parseVoiceCommand(text, opts = {}) {
   const raw = String(text || '')
   const body = stripWake(normalize(raw))
 
@@ -337,19 +368,22 @@ function parseVoiceCommand(text) {
   if (/(快退|后退|往前)/.test(body)) return { action: 'seek', value: -10, raw }
 
   // 点歌必须先于通用「播放」词表，否则「播放晴天」会被当成继续播放
-  const playMatch = body.match(/^(播放|来一首|来首|点歌|放一下|放首|我想听|我要听)(.*)$/)
+  const playMatch = opts.strict
+    ? (extractSongQueryStrict(body) ? { 2: extractSongQueryStrict(body) } : null)
+    : body.match(/^(播放|来一首|来首|点歌|放一下|放首|我想听|我要听)(.*)$/)
   if (playMatch && playMatch[2]) {
-    return { action: 'playSong', query: playMatch[2].replace(/的|_/g, ''), raw }
+    const query = String(playMatch[2]).replace(/的|_/g, '').trim()
+    if (query) return { action: 'playSong', query, raw }
   }
   if (/^(关闭语音|退出语音|语音关)$/.test(body)) return { action: 'voiceOff', raw }
 
   // 高频动作：先整句词表 + 近似，再退到「句子里找命令词」（其余词当杂音）
-  const hit = matchAction(body)
+  const hit = opts.strict ? strictHit(matchAction(body), body) : matchAction(body)
   if (hit) return { action: hit.action, raw, how: hit.how }
-  const windowHit = matchActionInText(body)
+  const windowHit = opts.strict ? strictHit(matchActionInText(body), body) : matchActionInText(body)
   if (windowHit) return { action: windowHit.action, raw, how: windowHit.how, win: windowHit.win }
 
   return { action: 'unknown', raw }
 }
 
-module.exports = { parseVoiceCommand, normalize, stripWake, hasWakeWord, hasWakeLoose, levenshtein, matchAction, matchActionInText }
+module.exports = { parseVoiceCommand, normalize, stripWake, hasWakeWord, hasWakeLoose, levenshtein, matchAction, matchActionInText, strictHit }
