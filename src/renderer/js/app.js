@@ -138,8 +138,29 @@ async function createAudioEngine(settings) {
     fadeMs: exclusiveOK ? 0 : (settings.fadeMs ?? 350)
   })
 
+  // v2.8.88：语音指令窗临时压低播放音量，识别结束恢复；不写设置、不动用户音量条。
+  // 用 silent 变体避免 vol-change → saveSettings 把 duck 后的音量存盘。
+  let voiceDuckBackup = null
+  function duckPlayback(on) {
+    if (on) {
+      if (!voiceDuckBackup) voiceDuckBackup = { volume: player.volume, muted: player.muted }
+      const v = Math.min(voiceDuckBackup.volume, 0.28)
+      player.setVolume(v, true)
+      if (!voiceDuckBackup.muted) audio.volume = v
+      return
+    }
+    if (!voiceDuckBackup) return
+    const b = voiceDuckBackup
+    voiceDuckBackup = null
+    player.setVolume(b.volume, true)
+    player.muted = !!b.muted
+    audio.volume = b.muted ? 0 : b.volume
+    UI.setVolume(player.volume, player.muted)
+  }
+
   // v2.8.65：把播放动作暴露给离线语音挂件。只给动作，不把 player 实例整个泄漏出去。
   window.LxVoiceController = {
+    duck: duckPlayback,
     next: () => player.next(),
     // v2.8.71：语音「上一首」必须真的退一首。force=true 绕开「超过 3 秒回本曲开头」，
     // 否则说完指令时新曲早过了 3 秒，永远只是在重放当前这首。

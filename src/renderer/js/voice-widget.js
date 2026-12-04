@@ -23,6 +23,8 @@
   var processor = null
   var bubbleTimer = null
   var sensTimer = null
+  var ducking = false
+  var micNsOn = false
   var state = { enabled: false, wakeEnabled: true, sensitivity: 3, floating: false, ready: false }
 
   function say(text, ms) {
@@ -56,6 +58,37 @@
     processor = null
     micStream = null
     audioCtx = null
+    micNsOn = false
+  }
+
+  /**
+   * v2.8.88：唤醒期关降噪（轻声单字不能被当底噪吃掉），指令窗期开降噪
+   * （歌词/键盘声已经不需要靠声母细节去触发唤醒，干净音频对 ASR 更重要）。
+   */
+  function setMicNoiseSuppression(on) {
+    on = !!on
+    if (on === micNsOn) return
+    micNsOn = on
+    if (!micStream) return
+    try {
+      const track = micStream.getAudioTracks && micStream.getAudioTracks()[0]
+      if (track && track.applyConstraints) {
+        track.applyConstraints({ noiseSuppression: on }).catch(function () {})
+      }
+    } catch (_) {}
+  }
+
+  /** 只在主窗口压播放音量；浮窗没有 player，状态到了也不做。 */
+  function setDucking(on) {
+    on = !!on
+    if (!isMain() || on === ducking) return
+    ducking = on
+    setMicNoiseSuppression(on)
+    try {
+      if (window.LxVoiceController && typeof window.LxVoiceController.duck === 'function') {
+        window.LxVoiceController.duck(on)
+      }
+    } catch (_) {}
   }
 
   function startMic() {
@@ -82,6 +115,7 @@
       }
     }).then(function (stream) {
       micStream = stream
+      setMicNoiseSuppression(ducking)
       var AC = window.AudioContext || window.webkitAudioContext
       audioCtx = new AC()
       var src = audioCtx.createMediaStreamSource(stream)
@@ -502,6 +536,7 @@
       orb.classList.toggle('error', s.state === 'error')
       syncPanel()
       syncVoiceStatus(s)
+      setDucking(s.state === 'listening' && s.duck !== false)
       if (s.state === 'listening') say('在听，请说指令…', 8000)
       else if (s.state === 'error') say('语音模型加载失败：' + (s.error || '未知错误'), 6000)
       else if (s.state === 'ready' || s.state === 'off') {
@@ -515,6 +550,7 @@
     })
     api.onVoiceRecognized(function (p) {
       orb.classList.remove('listening')
+      setDucking(false)
       if (!p) return
       say(p.text ? '听到：' + p.text : '没听清，再说一次')
       if (isMain() && p.intent) execute(p.intent)
