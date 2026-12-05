@@ -261,7 +261,7 @@ class VoiceEngine {
         this.error = null
         this.ready = true
         this.log('[voice] 模型加载完成（KWS + Paraformer int8，纯离线）')
-        if (this.speaker && this.speaker.hasProfile()) this.speaker.ensureReady().catch(() => {})
+        if (this.speaker) this.speaker.ensureReady().catch(() => {})
         this.status('ready')
         return true
       } catch (err) {
