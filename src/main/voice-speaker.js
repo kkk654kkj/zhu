@@ -59,6 +59,7 @@ class SpeakerVerifier {
   }
 
   ensureReady() {
+    this.log('[speaker] ensureReady profile=' + profilePath(this.app))
     if (!this.hasProfile()) {
       this.enabled = false
       return Promise.resolve(false)
