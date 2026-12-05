@@ -15,6 +15,7 @@ const { parseVoiceCommand, hasWakeWord, hasWakeLoose } = require('./voice-intent
 const { VadTracker, SAMPLE_RATE } = require('./voice-vad')
 const VOICE_MODEL = require('./voice-classifier')
 const VOICE_FILTER = require('./voice-filter')
+const VOICE_SPEAKER = require('./voice-speaker')
 
 const CMD_WINDOW_MS = 6000
 // v2.8.66：点挂件后用户常会先想一下再说，5 秒太紧（实测出现「没听清」）；放宽到 8 秒。
@@ -72,6 +73,10 @@ class VoiceEngine {
     this.findSong = typeof opts.findSong === 'function' ? opts.findSong : null
     // v2.8.89：本地上下文（播放状态 / 最近动作 / 曲目数），只约束小模型的低置信结果。
     this.getContext = typeof opts.getContext === 'function' ? opts.getContext : null
+    // v2.8.90：本地声纹排他（档案只在 userData，未建档时自动关闭）。
+    this.speaker = new VOICE_SPEAKER.SpeakerVerifier({ app: this.app, log: this.log })
+    this.speakerBuf = []
+    this.speakerBufSamples = 0
     this.log = typeof opts.log === 'function' ? opts.log : () => {}
     this.sherpa = null
     this.kws = null
@@ -256,6 +261,7 @@ class VoiceEngine {
         this.error = null
         this.ready = true
         this.log('[voice] 模型加载完成（KWS + Paraformer int8，纯离线）')
+        if (this.speaker && this.speaker.hasProfile()) this.speaker.ensureReady().catch(() => {})
         this.status('ready')
         return true
       } catch (err) {
@@ -311,6 +317,7 @@ class VoiceEngine {
     let samples = input instanceof Float32Array ? input : new Float32Array(input || [])
     if (!samples.length) return
     samples = this.applyGain(samples)
+    this.pushSpeakerBuf(samples)
     if (this.mode !== 'idle') {
       this.cmdChunks.push(samples)
       this.cmdSamples += samples.length
@@ -342,7 +349,7 @@ class VoiceEngine {
         while (this.kws.isReady(stream) && guard++ < 32) {
           this.kws.decode(stream)
           const r = this.kws.getResult(stream)
-          if (r && r.keyword) { this.onWake(r.keyword); woke = true; break }
+          if (r && r.keyword) { this.onWake(r.keyword).catch(() => {}); woke = true; break }
         }
       }
       // v2.8.72：这里本来想做「每 20 秒静音处轮换流」，实测反而更差（白噪背景 4 轮只剩 1 轮命中，
@@ -394,6 +401,18 @@ class VoiceEngine {
   }
 
   /* ---------------- 唤醒前预卷（v2.8.74） ---------------- */
+
+  /** v2.8.90：保留最近 1.5 秒给声纹校验，够 CAMPPlus 提取声纹且不会明显吃内存。 */
+  pushSpeakerBuf(samples) {
+    if (!samples || !samples.length) return
+    this.speakerBuf.push(samples)
+    this.speakerBufSamples += samples.length
+    const max = SAMPLE_RATE * 1.5
+    while (this.speakerBufSamples > max && this.speakerBuf.length > 1) {
+      const d = this.speakerBuf.shift()
+      this.speakerBufSamples -= d.length
+    }
+  }
 
   pushPreRoll(samples) {
     this.preRoll.push(samples)
@@ -525,6 +544,14 @@ class VoiceEngine {
         this.log('[voice] fb miss "' + text + '"')
         return
       }
+      // v2.8.90：兜底路径也必须过声纹；非本人整段静默丢弃，不弹窗、不执行。
+      if (this.speaker && this.speaker.hasProfile()) {
+        const owner = await this.speaker.isOwner(merged, SAMPLE_RATE)
+        if (!owner) {
+          this.log('[voice] fallback rejected by speaker verifier')
+          return
+        }
+      }
       this.log('[voice] fb hit "' + text + '"')
       this.fbGap = FB_MIN_GAP_MS
       const intent = this.resolveIntent(text)
@@ -611,12 +638,18 @@ class VoiceEngine {
     } catch { /* 模型刚重建时忽略 */ }
   }
 
-  onWake(keyword) {
+  async onWake(keyword) {
+    // 非本人声音：不唤醒、不执行、不提示；换掉 KWS 流避免连续命中。
+    if (this.speaker && this.speaker.hasProfile()) {
+      const ok = await this.speaker.isOwner(this.mergeChunks(this.speakerBuf), SAMPLE_RATE)
+      if (!ok) {
+        this.rotateKws()
+        this.log('[voice] wake rejected by speaker verifier')
+        return
+      }
+    }
     // v2.8.71：唤醒命中后必须换一条**新的** KWS 流。
-    // 实测（真机录音「猪切割」连喂 4 遍，见 .tmp/kws-freshstream.js 结论）：
-    //   同一条流命中过一次之后，后续整段音频全部漏检（P1 中、P2/P3 全哑，P4 才偶发恢复）；
-    //   kws.reset(stream) 也不管用（复位 + 垫 1 秒静音照样漏），只有 createStream() 换新流才 4/4 全中。
-    // 这就是「喊了猪没反应、要喊好几遍」的主因 —— 每成功唤醒一次，下一次就更容易漏。
+    // 同一条流命中过一次之后，后续整段音频全部漏检；只有 createStream() 换新流才 4/4 全中。
     this.rotateKws()
     this.beginCommand('wake')
     this.emit('voice:wake', { keyword })
