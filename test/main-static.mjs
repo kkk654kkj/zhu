@@ -1140,6 +1140,12 @@ function main() {
       /getContext:\s*\(/.test(read('src/main/main.js')) &&
       /recentActions: voiceRecentActions\.slice\(\)/.test(read('src/main/main.js')) &&
       fs.existsSync(path.join(ROOT, 'src/assets/voice/intent/intent-model.json')))
+    ok('v2.8.90：本地声纹排他（档案只在 userData）',
+      /VOICE_SPEAKER = require\('.\/voice-speaker'\)/.test(engine71) &&
+      /this\.speaker\.isOwner\(this\.mergeChunks\(this\.speakerBuf\)/.test(engine71) &&
+      /this\.speaker\.isOwner\(merged, SAMPLE_RATE\)/.test(engine71) &&
+      fs.existsSync(path.join(ROOT, 'src/assets/voice/speaker/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx')) &&
+      !/voice-speaker\.json[\s\S]{0,400}assets\/voice/.test(engine71))
     ok('v2.8.77/2.8.78：多流错位唤醒 + 兜底 180ms 起收',
       /const KWS_STAGGERS = \[0, 120, 240, 360\]/.test(engine71) &&
       /this\.kwsStreams = streams/.test(engine71) &&
