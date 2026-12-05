@@ -73,11 +73,12 @@ class VoiceEngine {
     this.findSong = typeof opts.findSong === 'function' ? opts.findSong : null
     // v2.8.89：本地上下文（播放状态 / 最近动作 / 曲目数），只约束小模型的低置信结果。
     this.getContext = typeof opts.getContext === 'function' ? opts.getContext : null
+    this.log = typeof opts.log === 'function' ? opts.log : () => {}
     // v2.8.90：本地声纹排他（档案只在 userData，未建档时自动关闭）。
+    // 注意 this.log 必须先赋值，否则模块内日志会静默丢失。
     this.speaker = new VOICE_SPEAKER.SpeakerVerifier({ app: this.app, log: this.log })
     this.speakerBuf = []
     this.speakerBufSamples = 0
-    this.log = typeof opts.log === 'function' ? opts.log : () => {}
     this.sherpa = null
     this.kws = null
     this.asr = null
