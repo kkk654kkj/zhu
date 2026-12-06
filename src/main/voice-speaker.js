@@ -100,26 +100,42 @@ class SpeakerVerifier {
     return this.loading
   }
 
-  /** @returns {Promise<boolean>} true=放行，false=非本人 */
-  async isOwner(samples, sampleRate = 16000) {
-    if (!this.hasProfile()) return true // 没建档时不拦，避免锁死用户
+  /**
+   * v2.8.91：提取本人相似度分数（0~1，或 null=无法校验）。
+   * v2.8.90 成品实测踩坑：compute(stream) 默认 enableExternalBuffer=true，
+   * C++ 用 napi external ArrayBuffer 包返回值，Electron 主进程直接抛
+   * 「External buffers are not allowed」→ 每次校验都失败 → fail-open 全放行，
+   * 声纹排他等于没开。这里固定传 false 走拷贝路径，并抽出 score() 供
+   * 唤醒/兜底/指令窗三条闸门共用。
+   */
+  async score(samples, sampleRate = 16000) {
+    if (!this.hasProfile()) return null
     const ready = await this.ensureReady()
-    if (!ready) return true // 模型/档案异常时 fail-open，但写日志
-    if (!samples || samples.length < sampleRate * 0.25) return false
+    if (!ready) return null
+    if (!samples || samples.length < sampleRate * 0.25) return null
     try {
       const stream = this.extractor.createStream()
       stream.acceptWaveform({ sampleRate: Number(sampleRate) || 16000, samples })
       if (stream.inputFinished) stream.inputFinished()
-      if (!this.extractor.isReady(stream)) return false
-      const emb = this.extractor.compute(stream)
-      const score = cosine(emb, this.profile.centroid)
-      const ok = score >= this.threshold
-      this.log('[speaker] score=' + score.toFixed(4) + ' threshold=' + this.threshold.toFixed(2) + ' ' + (ok ? 'pass' : 'reject'))
-      return ok
+      if (!this.extractor.isReady(stream)) return null
+      const emb = this.extractor.compute(stream, false)
+      return cosine(emb, this.profile.centroid)
     } catch (err) {
-      this.log('[speaker] 校验失败：' + ((err && err.message) || err))
-      return true
+      this.log('[speaker] 提取失败：' + ((err && err.message) || err))
+      return null
     }
+  }
+
+  /** @returns {Promise<boolean>} true=放行，false=非本人 */
+  async isOwner(samples, sampleRate = 16000) {
+    if (!this.hasProfile()) return true // 没建档时不拦，避免锁死用户
+    // 样本太短提不出可靠特征：按非本人处理（保持 v2.8.90 语义）
+    if (!samples || samples.length < (Number(sampleRate) || 16000) * 0.25) return false
+    const sc = await this.score(samples, sampleRate)
+    if (sc == null) return true // 模型/档案异常时 fail-open，但写日志
+    const ok = sc >= this.threshold
+    this.log('[speaker] score=' + sc.toFixed(4) + ' threshold=' + this.threshold.toFixed(2) + ' ' + (ok ? 'pass' : 'reject'))
+    return ok
   }
 }
 

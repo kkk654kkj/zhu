@@ -91,4 +91,37 @@ assert.equal(hasWakeWord('今天天气不错'), false)
 assert.equal(levenshtein('下一首', '上一首'), 1)
 assert.equal(parseVoiceCommand('猪，播放周杰伦的晴天').query, '周杰伦晴天')
 
+// v2.8.91：误唤醒修复——句首唤醒判定（剥礼貌前缀后 startsWith），不再「前 4 字含猪系字」
+const { hasWakeLoose, stripPolite } = require('../src/main/voice-intent.js')
+// 正例：真喊它（含礼貌前缀 / 同音写法）
+assert.equal(hasWakeWord('猪，下一首'), true)
+assert.equal(hasWakeWord('嗯，小猪小猪，下一首'), true)
+assert.equal(hasWakeWord('那个小猪切歌'), true)
+assert.equal(hasWakeWord('朱下一首'), true)
+assert.equal(hasWakeWord('竹，暂停'), true)
+assert.equal(hasWakeWord('猪会计'), true)      // findings-15 #13：真喊它只是指令没听清
+// 负例：家族字不在句首的正常话——旧版会误唤醒（前 4 字含 猪/朱/珠/诸/竹）
+assert.equal(hasWakeWord('主持人宣布结果'), false)
+assert.equal(hasWakeWord('今天天气不错'), false)
+assert.equal(hasWakeWord('逐步推进'), false)   // 「逐」不在唤醒词表
+assert.equal(hasWakeWord('他叫朱丽叶'), false)
+assert.equal(hasWakeWord('祝你好运'), false)
+// 句首单字唤醒词（「竹，暂停」要能喊应）对「竹林深处」仍命中——
+// 判定层挡不住这种固有歧义，由引擎层「意图无效+多字 → 静默丢弃」兜住（见 voice-fallback 回归）
+assert.equal(hasWakeWord('竹林深处'), true)
+assert.equal(hasWakeWord('朱丽叶'), true)
+// loose：本人实测「猪静音」→「主静音」必须救回；正常 3~4 字词不再整句误判
+assert.equal(hasWakeLoose('主静音'), true)     // 句首家族字
+assert.equal(hasWakeLoose('祝好'), true)       // 1~2 字整句放宽
+assert.equal(hasWakeLoose('猪'), true)
+// 「逐步推进」「祝你好运」「竹林深处」句首就是家族字——判定层挡不住这种固有歧义，
+// 由引擎层兜：loose 命中但解析不出有效指令时不再开窗（见 voice-fallback 回归）
+assert.equal(hasWakeLoose('逐步推进'), true)
+assert.equal(hasWakeLoose('祝你好运'), true)
+assert.equal(hasWakeLoose('竹林深处'), true)
+assert.equal(hasWakeLoose('他叫朱丽叶'), false)  // 家族字不在句首
+// 礼貌前缀剥离（新导出）
+assert.equal(stripPolite('嗯猪下一首'), '猪下一首')
+assert.equal(stripPolite('那个那个猪'), '猪')
+
 console.log('voice-intent: ' + cases.length + ' cases passed')

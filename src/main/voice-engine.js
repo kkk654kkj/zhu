@@ -11,7 +11,7 @@
  *  - 指令解析走 voice-intent.js（纯规则），不经过任何大模型。
  */
 const path = require('path')
-const { parseVoiceCommand, hasWakeWord, hasWakeLoose } = require('./voice-intent')
+const { parseVoiceCommand, hasWakeWord, hasWakeLoose, normalize } = require('./voice-intent')
 const { VadTracker, SAMPLE_RATE } = require('./voice-vad')
 const VOICE_MODEL = require('./voice-classifier')
 const VOICE_FILTER = require('./voice-filter')
@@ -180,7 +180,8 @@ class VoiceEngine {
 
   /**
    * v2.8.89：上下文消歧。只约束小模型兜底，strict 精确命中永远直通。
-   * 播放/暂停与当前状态矛盾时拒执行；空曲库时不猜切歌；最近动作可帮「继续/暂停」二选一。
+   * 播放/暂停与当前状态矛盾时拒执行；空曲库时不猜切歌；快进/快退只在播放中有意义
+   * （v2.8.91：「逐步推进」被小模型判成 seek，没放歌时不许动）。
    */
   applyContext(intent) {
     if (!this.getContext) return intent
@@ -191,6 +192,7 @@ class VoiceEngine {
     if (intent.action === 'pause' && ctx.playing === false) return unknown
     if (intent.action === 'play' && ctx.playing === true && recent[recent.length - 1] !== 'pause') return unknown
     if ((intent.action === 'next' || intent.action === 'prev') && ctx.visibleCount === 0) return unknown
+    if (intent.action === 'seek' && ctx.playing === false) return unknown
     return Object.assign({}, intent, { context: { playing: !!ctx.playing, recent: recent } })
   }
 
@@ -540,42 +542,63 @@ class VoiceEngine {
       if (!text) return
       if (this.mode !== 'idle') return // 这期间 KWS 已经醒了，交给指令窗
       // 短句（说话不到 1 秒）放宽：单说一个「猪」常被认成 主 / 住 / 祝，只看同音字
+      const hitStrict = hasWakeWord(text)
       const loose = speechMs > 0 && speechMs <= 1000 && hasWakeLoose(text)
-      if (!hasWakeWord(text) && !loose) {
+      if (!hitStrict && !loose) {
         this.log('[voice] fb miss "' + text + '"')
         return
       }
-      // v2.8.90：兜底路径也必须过声纹；非本人整段静默丢弃，不弹窗、不执行。
-      if (this.speaker && this.speaker.hasProfile()) {
-        const owner = await this.speaker.isOwner(merged, SAMPLE_RATE)
-        if (!owner) {
-          this.log('[voice] fallback rejected by speaker verifier')
-          return
-        }
-      }
       this.log('[voice] fb hit "' + text + '"')
       this.fbGap = FB_MIN_GAP_MS
-      const intent = this.resolveIntent(text)
-      this.log('[voice] fallback(' + text + ') → ' + intent.action)
-      // 同一段里偷跑已经报过一次唤醒，收句时别再报第二遍
-      const alreadyWoke = !!segStartAt && this.fbWokeSeg === segStartAt
-      if (!alreadyWoke) {
-        this.fbWokeSeg = segStartAt
-        this.emit('voice:wake', { keyword: '猪', source: 'asr' })
+      let intent = this.resolveIntent(text)
+      // v2.8.91：小模型兜底只允许在指令窗里救命令。空闲兜底路径上正常话被
+      // 小模型误分类会**直接执行**（实测「逐步推进」被判成 seek），一律降级为
+      // unknown，走下面的开窗/丢弃判定。
+      if (intent.how === 'model') {
+        intent = Object.assign({}, intent, { action: 'unknown', modelDowngraded: true })
       }
-      if (intent.action === 'empty' || intent.action === 'unknown') {
-        // 只喊了一声 / 喊完没听清指令：开个窗等下一句，别直接执行
+      this.log('[voice] fallback(' + text + ') → ' + intent.action)
+      const effective = intent.action !== 'empty' && intent.action !== 'unknown'
+      // v2.8.91：多字 loose 误判（「逐步推进」「朱丽叶」这类正常话，家族字恰好在句首）
+      // 一律静默丢弃——不开窗、不声纹、不执行。只有句首真是唤醒词，
+      // 或整句就剩一个字（喊它一声被 ASR 写歪），才开窗等下一句。
+      if (!effective) {
+        const bare = normalize(text).replace(/^(给我|帮我|请|麻烦|那个|嗯|啊|哎)/, '').length <= 1
+        if (!hitStrict && !bare) {
+          this.log('[voice] fb ambiguous "' + text + '" → 静默丢弃')
+          return
+        }
         if (early) return // 偷跑阶段先不弹窗，等正常收句再说
+        if (!(await this.ownerOk(merged))) return
+        if (!this.reportWake(segStartAt)) return
         this.beginCommand('wake')
         return
       }
+      if (!(await this.ownerOk(merged))) return
       if (early) this.resetFallback() // 偷跑命中：这一段已经用掉了，别再收一次
+      this.reportWake(segStartAt)
       this.emit('voice:recognized', { text, intent, source: 'asr' })
     } catch (err) {
       this.log('[voice] fallback 识别失败: ' + ((err && err.message) || err))
     } finally {
       this.fbBusy = false
     }
+  }
+
+  /** v2.8.91：兜底/唤醒声纹校验收口。非本人返回 false（已写日志）。 */
+  async ownerOk(merged) {
+    if (!this.speaker || !this.speaker.hasProfile()) return true
+    const owner = await this.speaker.isOwner(merged, SAMPLE_RATE)
+    if (!owner) this.log('[voice] fallback rejected by speaker verifier')
+    return owner
+  }
+
+  /** 同一段里偷跑已经报过一次唤醒，收句时别再报第二遍。 */
+  reportWake(segStartAt) {
+    if (!!segStartAt && this.fbWokeSeg === segStartAt) return false
+    this.fbWokeSeg = segStartAt
+    this.emit('voice:wake', { keyword: '猪', source: 'asr' })
+    return true
   }
 
   mergeChunks(chunks) {
@@ -750,13 +773,33 @@ class VoiceEngine {
     try {
       // 试识别已经出结果时直接用，不必再跑一遍 ASR
       let text = pre ? pre.text : ''
+      let merged = null
       if (!pre) {
         // 走串行队列：兜底与指令窗共用同一个识别器；识别前先过噪声闸门
-        const merged = this.applyGate(this.mergeChunks(chunks))
+        merged = this.applyGate(this.mergeChunks(chunks))
         text = await this.decodeSamples(merged)
       }
       const intent = pre ? pre.intent : this.resolveIntent(text)
       this.log('[voice] ' + mode + ' → ' + JSON.stringify(text))
+      // v2.8.91：指令窗执行闸门。误唤醒（噪声/歌词 KWS 误中）后开窗，
+      // 窗内的环境音/别人说话被识别成「下一首/暂停」会直接执行——用户主诉的
+      // 「没人喊猪、后续指令也误判」就是这条链。有效意图在执行前必须再过一次
+      // 声纹：非本人/纯背景音不执行也不提示。灰区放行（阈值 -0.10），
+      // 避免放歌场景本人分数波动（实测 0.47~0.68）误拒；分数记日志，下轮校准。
+      if (this.speaker && this.speaker.hasProfile() &&
+          intent.action !== 'empty' && intent.action !== 'unknown' && intent.action !== 'error') {
+        const sc = await this.speaker.score(merged || this.mergeChunks(chunks), SAMPLE_RATE)
+        if (sc != null && sc < this.speaker.threshold - 0.10) {
+          this.log('[voice] ' + mode + ' 指令被声纹拒识 score=' + sc.toFixed(4) + ' text=' + JSON.stringify(text))
+          this.finishing = false
+          this.speculating = false
+          this.preDecoded = null
+          this.rotateKws()
+          this.status('ready')
+          return
+        }
+        if (sc != null) this.log('[voice] window speaker score=' + sc.toFixed(4) + ' pass')
+      }
       this.emit('voice:recognized', { text, intent, source: mode })
     } catch (err) {
       this.log('[voice] ASR 失败: ' + ((err && err.message) || err))

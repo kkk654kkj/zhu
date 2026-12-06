@@ -22,9 +22,6 @@ const WAKE_WORDS = [
   '猪猪', '朱朱', '珠珠', '竹竹', '猪', '朱', '珠', '诸', '竹'
 ]
 
-/** 只在「判断这句话是不是在喊它」时放宽到这些字（不做剥离，避免误伤正常词） */
-const WAKE_CHARS = /猪|朱|珠|诸|竹/
-
 /**
  * 中文 ASR 同音误识归一表。
  * 只映射「明显同音、且不可能有别的合法含义」的组合，避免把正常说话误判成指令。
@@ -88,21 +85,36 @@ function stripWake(text) {
   return s
 }
 
-/** 短句专用更宽的判断：整段只有两三个字时，出现这些同音字就算喊它（「猪」单说常被认成 主/住/祝/逐） */
+/** 短句专用更宽的家族：单说一声「猪」常被 ASR 认成 主/住/逐/祝/煮（本人实测「猪静音」→「主静音」） */
 const WAKE_LOOSE = /猪|朱|珠|诸|竹|主|住|逐|祝|煮/
 
-function hasWakeLoose(text) {
-  const s = normalize(text)
-  if (!s || s.length > 4) return false
-  return WAKE_LOOSE.test(s)
+/** 只在「判断这句话是不是在喊它」时用：礼貌前缀剥掉后，句首必须是唤醒词。
+ * v2.8.91 修复误唤醒：旧版用「前 4 个字里出现 猪/朱/珠/诸/竹」判定，
+ * 歌词/台词里的「竹林深处」「朱丽叶」等都会被当成在喊它 → 误唤醒 → 开窗 → 后续环境音被误执行。
+ * 现在只认句首（礼貌词「嗯/那个/给我」等已剥），「嗯猪下一首」仍中，「竹林深处」不再中。 */
+function stripPolite(s) {
+  for (let i = 0; i < 3; i++) {
+    const before = s
+    s = s.replace(/^(给我|帮我|请|麻烦|那个|嗯|啊|哎)/, '')
+    if (s === before) break
+  }
+  return s
 }
 
-/** 这句话里有没有喊它（给「整句识别兜底」判断用：不要求一定在开头，前 4 个字里出现即可） */
 function hasWakeWord(text) {
-  const s = normalize(text)
+  const s = stripPolite(normalize(text))
   if (!s) return false
-  for (const w of WAKE_WORDS) if (s.startsWith(w)) return true
-  return WAKE_CHARS.test(s.slice(0, 4))
+  return WAKE_WORDS.some((w) => s.startsWith(w))
+}
+
+function hasWakeLoose(text) {
+  const s = stripPolite(normalize(text))
+  if (!s || s.length > 4) return false
+  // 整句只有 1~2 字：单说一声「猪」常被认成 主/住/祝/煮/逐，全家族放宽
+  if (s.length <= 2) return WAKE_LOOSE.test(s)
+  // 3~4 字（本人实测「猪静音」被写成「主静音」）：家族字必须落在句首，
+  // 避免「逐步推进」「祝你好运」这类正常词整句被当成在喊它
+  return WAKE_LOOSE.test(s[0])
 }
 
 function numberFrom(text) {
@@ -388,4 +400,4 @@ function parseVoiceCommand(text, opts = {}) {
   return { action: 'unknown', raw }
 }
 
-module.exports = { parseVoiceCommand, normalize, stripWake, hasWakeWord, hasWakeLoose, levenshtein, matchAction, matchActionInText, strictHit }
+module.exports = { parseVoiceCommand, normalize, stripWake, stripPolite, hasWakeWord, hasWakeLoose, levenshtein, matchAction, matchActionInText, strictHit }

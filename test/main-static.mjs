@@ -1108,11 +1108,12 @@ function main() {
       !/KWS_ROTATE_SAMPLES/.test(engine71) &&
       /WAKE_LOCKOUT_MS = 250/.test(engine71))
     ok('v2.8.73/2.8.74：整句识别兜底接在 KWS 漏检之后（喊了猪没反应时靠 ASR 捞回来）',
-      /const { parseVoiceCommand, hasWakeWord, hasWakeLoose } = require\('\.\/voice-intent'\)/.test(engine71) &&
+      /const { parseVoiceCommand, hasWakeWord, hasWakeLoose, normalize } = require\('\.\/voice-intent'\)/.test(engine71) &&
       /if \(!woke && this\.mode === 'idle'\) this\.trackFallback\(samples, sampleRate, idleRms\)/.test(engine71) &&
       /async tryFallbackWake\(chunks, speechMs = 0/.test(engine71) &&
       /const loose = speechMs > 0 && speechMs <= 1000 && hasWakeLoose\(text\)/.test(engine71) &&
-      /if \(!hasWakeWord\(text\) && !loose\) \{/.test(engine71) &&
+      /const hitStrict = hasWakeWord\(text\)/.test(engine71) &&
+      /if \(!hitStrict && !loose\) \{/.test(engine71) &&
       /decodeSamples\(merged\)/.test(engine71))
     ok('v2.8.74：兜底阈值放宽 + 长句截断 + 固定间隔 + 麦克风电平体检（给日志留证据）',
       /Math\.max\(0\.006, this\.vad\.noiseFloor \* 1\.25\)/.test(engine71) &&
@@ -1130,7 +1131,7 @@ function main() {
       /' gain=' \+ this\.gain\.toFixed\(2\)/.test(engine71))
     ok('v2.8.76：指令窗噪声闸门（喊完猪之后只留人声，杂音压掉）',
       /applyGate\(wav\) \{/.test(engine71) &&
-      /const merged = this\.applyGate\(this\.mergeChunks\(chunks\)\)/.test(engine71) &&
+      /merged = this\.applyGate\(this\.mergeChunks\(chunks\)\)/.test(engine71) &&
       /\[voice\] soft gate keep=/.test(engine71) &&
       /case 'unknown': label = '没听清，再说一次'/.test(read('src/renderer/js/voice-widget.js')))
     ok('v2.8.89：离线小模型 + 软声学前端 + 上下文消歧',

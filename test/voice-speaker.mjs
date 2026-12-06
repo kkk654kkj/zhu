@@ -84,4 +84,21 @@ fs.writeFileSync(profile, JSON.stringify({
   ok('太短音频拒绝', await v.isOwner(new Float32Array(1000), 16000) === false)
 }
 
+{
+  // v2.8.91：score() 接口——三条闸门（KWS/兜底/指令窗）共用
+  const v = new SpeakerVerifier({ app, log: () => {} })
+  const noise2 = new Float32Array(32000)
+  let seed2 = 7
+  for (let i = 0; i < noise2.length; i++) {
+    seed2 = (seed2 * 1103515245 + 12345) & 0x7fffffff
+    noise2[i] = (seed2 / 0x7fffffff) * 0.02 - 0.01
+  }
+  const scOwner = await v.score(samples, 16000)
+  const scNoise = await v.score(noise2, 16000)
+  ok('score() 本人 ≈1.0', scOwner != null && scOwner > 0.9, 'score=' + (scOwner == null ? 'null' : scOwner.toFixed(4)))
+  ok('score() 噪声远低于阈值', scNoise != null && scNoise < v.threshold, 'score=' + (scNoise == null ? 'null' : scNoise.toFixed(4)))
+  ok('score() 太短音频返回 null', await v.score(new Float32Array(1000), 16000) === null)
+  ok('score() 无档案返回 null', await new SpeakerVerifier({ app: { isPackaged: false, getAppPath: () => ROOT, getPath: () => path.join(TMP, 'no-profile') }, log: () => {} }).score(samples, 16000) === null)
+}
+
 console.log('全部通过（' + pass + ' 项）')

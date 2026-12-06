@@ -118,5 +118,109 @@ ok('只喊唤醒词不执行任何动作', events.filter((e) => e.ev === 'rec').
   JSON.stringify(events))
 ok('喊完没指令 → 开指令窗等下一句', engine.mode === 'wake', 'mode=' + engine.mode)
 
+// ④ v2.8.91：兜底解析-闸门链直接驱动（绕过 VAD/墙钟时序，逐 case 验证）
+const seg = [noise.subarray(0, 16000)]   // ≥0.25s，够声纹/闸门用
+const realDecode = engine.decodeSamples.bind(engine)
+const realSpeaker = engine.speaker
+engine.cancelCommand()
+await sleep(300)
+
+// 有档案 + 非本人（isOwner 恒 false）：一切兜底命中都必须静默丢弃
+engine.speaker = { hasProfile: () => true, threshold: 0.6, score: async () => 0.3, isOwner: async () => false }
+async function fbCase(text, speechMs = 900) {
+  engine.mode = 'idle'
+  events = []
+  engine.decodeSamples = async () => text
+  await engine.tryFallbackWake(seg, speechMs, false, 0)
+  return events
+}
+{
+  const e = await fbCase('竹林深处')
+  ok('非本人：歌词「竹林深处」不开窗不执行', e.length === 0, JSON.stringify(e))
+}
+{
+  const e = await fbCase('朱丽叶')
+  ok('非本人：歌词「朱丽叶」不开窗不执行', e.length === 0, JSON.stringify(e))
+}
+{
+  const e = await fbCase('主静音')
+  ok('非本人：「主静音」同音命中也被声纹拦下', e.length === 0, JSON.stringify(e))
+}
+{
+  const e = await fbCase('逐步推进')
+  ok('非本人：小模型误分类「逐步推进」不执行', e.length === 0, JSON.stringify(e))
+}
+
+// 无档案（fail-open）：验证判定层与闸门放行链
+engine.speaker = realSpeaker
+{
+  // 无档案（fail-open）时句首唤醒词必然开窗——与本人「猪会计」场景文本层不可分；
+  // 真实已建档场景由声纹拦（见上面非本人组）。这里只要求：绝不执行。
+  const e = await fbCase('竹林深处')
+  ok('无档案：歌词「竹林深处」不执行（最多开窗）', e.filter((x) => x.ev === 'rec').length === 0, JSON.stringify(e))
+}
+{
+  const e = await fbCase('朱丽叶')
+  ok('无档案：歌词「朱丽叶」不执行（最多开窗）', e.filter((x) => x.ev === 'rec').length === 0, JSON.stringify(e))
+}
+{
+  const e = await fbCase('祝好')
+  ok('无档案：正常短词「祝好」不开窗不执行', e.length === 0, JSON.stringify(e))
+}
+{
+  const e = await fbCase('逐步推进')
+  ok('无档案：小模型误分类「逐步推进」不执行（降级 unknown）', e.length === 0, JSON.stringify(e))
+}
+{
+  const e = await fbCase('主静音')
+  const r = e.filter((x) => x.ev === 'rec')
+  ok('无档案：「主静音」同音救回并执行静音', r.length === 1 && r[0].action === 'mute', JSON.stringify(e))
+}
+{
+  const e = await fbCase('猪会计')
+  const w = e.filter((x) => x.ev === 'wake')
+  const r = e.filter((x) => x.ev === 'rec')
+  ok('「猪会计」开指令窗等下一句（不误执行）', w.length === 1 && r.length === 0 && engine.mode === 'wake', JSON.stringify(e))
+  engine.cancelCommand()
+}
+
+// ⑤ 指令窗执行闸门：窗内识别出有效指令时必须过声纹（灰区 0.5 起步）
+engine.decodeSamples = async () => '猪切割'
+{
+  engine.speaker = { hasProfile: () => true, threshold: 0.6, score: async () => 0.3, isOwner: async () => true }
+  engine.mode = 'idle'
+  events = []
+  engine.beginCommand('wake')
+  engine.cmdChunks = [wav.subarray(0, 16000)]
+  engine.cmdSamples = 16000
+  await engine.finishCommand()
+  ok('窗内声纹低分（0.3<0.5）不执行指令', events.filter((x) => x.ev === 'rec').length === 0, JSON.stringify(events))
+}
+{
+  engine.speaker.score = async () => 0.9
+  engine.mode = 'idle'
+  events = []
+  engine.beginCommand('wake')
+  engine.cmdChunks = [wav.subarray(0, 16000)]
+  engine.cmdSamples = 16000
+  await engine.finishCommand()
+  const r = events.filter((x) => x.ev === 'rec')
+  ok('窗内声纹高分（0.9）放行执行 next', r.length === 1 && r[0].action === 'next', JSON.stringify(events))
+}
+{
+  // 窗内小模型兜底路径（strict 拒识后 model 命中）同样受声纹闸门约束
+  engine.speaker.score = async () => 0.3
+  engine.mode = 'idle'
+  events = []
+  engine.decodeSamples = async () => '逐步推进'
+  engine.beginCommand('wake')
+  engine.cmdChunks = [noise.subarray(0, 16000)]
+  engine.cmdSamples = 16000
+  await engine.finishCommand()
+  const r = events.filter((x) => x.ev === 'rec')
+  ok('窗内小模型误分类被声纹闸门拦下（不执行 seek）', r.length === 0 || r[0].action !== 'seek', JSON.stringify(events))
+}
+engine.speaker = realSpeaker
+engine.decodeSamples = realDecode
 console.log(fail ? `\n${pass} 通过 / ${fail} 失败` : `\n全部通过（${pass} 项）`)
 process.exit(fail ? 1 : 0)
