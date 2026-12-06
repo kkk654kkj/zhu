@@ -24,6 +24,11 @@ const MAX_BUFFER_SAMPLES = SAMPLE_RATE * 8
 // v2.8.71：一条指令收工后只锁 0.4 秒唤醒，连说两句（「下一首」→「上一首」）不用干等。
 const WAKE_LOCKOUT_MS = 250
 
+// v2.8.92：执行闸门灰区宽度。拦截线 = 档案阈值 - 这个值。
+// 真机实测本人分数 0.2~0.45、纯背景 0.09~0.2 → 0.25（0.60-0.35）起步，
+// 日志攒够真实分布后再收紧；不许直接改档案阈值（那是安静口令校准的基准）。
+const SPK_GATE_DELTA = 0.35
+
 /* v2.8.73：整句识别兜底。
  * 单字「猪」在 3.3M KWS 模型上本来就难（60~120ms 音频，跟 竹/主/住/逐 高度混淆）。
  * 所以空闲时另开一条「VAD 切句 → Paraformer 识别 → 看有没有喊它」的兜底：
@@ -405,12 +410,17 @@ class VoiceEngine {
 
   /* ---------------- 唤醒前预卷（v2.8.74） ---------------- */
 
-  /** v2.8.90：保留最近 1.5 秒给声纹校验，够 CAMPPlus 提取声纹且不会明显吃内存。 */
+  /**
+   * v2.8.92：缓冲从 1.5s 缩到 1.0s。KWS 命中时缓冲里唤醒词只占尾部 ~0.2-0.3s，
+   * 1.5s 意味着 80% 是背景（音乐/环境），CAMPPlus 的 embedding 被背景严重稀释
+   * ——这是 v2.8.91 真机本人分数掉到 0.09~0.45 的主因之一。1.0s 仍覆盖
+   * 最大错位流（360ms）+ 唤醒词全长，人声占比明显提高。
+   */
   pushSpeakerBuf(samples) {
     if (!samples || !samples.length) return
     this.speakerBuf.push(samples)
     this.speakerBufSamples += samples.length
-    const max = SAMPLE_RATE * 1.5
+    const max = SAMPLE_RATE * 1.0
     while (this.speakerBufSamples > max && this.speakerBuf.length > 1) {
       const d = this.speakerBuf.shift()
       this.speakerBufSamples -= d.length
@@ -574,7 +584,13 @@ class VoiceEngine {
         this.beginCommand('wake')
         return
       }
-      if (!(await this.ownerOk(merged))) return
+      // v2.8.92：直接执行前过执行闸门（0.25 档，挡纯背景 0.09~0.2，放行本人 0.2+）。
+      // 唤醒本身已 shadow 放行（见 ownerOk），拦截集中在这一道。
+      const gsc = await this.gateScore(merged)
+      if (gsc != null && this.speaker && gsc < this.speaker.threshold - SPK_GATE_DELTA) {
+        this.log('[voice] fallback 指令被声纹闸门拒 score=' + gsc.toFixed(4) + ' text=' + JSON.stringify(text))
+        return
+      }
       if (early) this.resetFallback() // 偷跑命中：这一段已经用掉了，别再收一次
       this.reportWake(segStartAt)
       this.emit('voice:recognized', { text, intent, source: 'asr' })
@@ -585,12 +601,26 @@ class VoiceEngine {
     }
   }
 
-  /** v2.8.91：兜底/唤醒声纹校验收口。非本人返回 false（已写日志）。 */
+  /**
+   * v2.8.92：唤醒声纹 shadow（v2.8.91 的 ownerOk 从拦截改为只记日志）。
+   * 真机实测本人分数 0.09~0.45，单档案（安静口令）+ 单阈值在远场/放歌场景
+   * 区分度不够，硬拦=本人喊不应。开窗本身无副作用，这里恒放行、日志攒数据。
+   */
   async ownerOk(merged) {
     if (!this.speaker || !this.speaker.hasProfile()) return true
-    const owner = await this.speaker.isOwner(merged, SAMPLE_RATE)
-    if (!owner) this.log('[voice] fallback rejected by speaker verifier')
-    return owner
+    await this.speaker.isOwner(merged, SAMPLE_RATE) // shadow：仅日志
+    return true
+  }
+
+  /**
+   * v2.8.92：执行闸门分数（fallback 直接执行与指令窗共用）。
+   * null=无档案/不可用（放行）。拦截线 = threshold - SPK_GATE_DELTA = 0.25：
+   * 真机数据里纯背景/音乐落在 0.09~0.2 一档，本人 0.2 以上——0.25 能挡住
+   * 明显不是人声的，同时放行本人大部分指令句（指令句比唤醒瞬间人声占比高）。
+   */
+  async gateScore(samples) {
+    if (!this.speaker || !this.speaker.hasProfile()) return null
+    return this.speaker.score(samples, SAMPLE_RATE)
   }
 
   /** 同一段里偷跑已经报过一次唤醒，收句时别再报第二遍。 */
@@ -663,14 +693,12 @@ class VoiceEngine {
   }
 
   async onWake(keyword) {
-    // 非本人声音：不唤醒、不执行、不提示；换掉 KWS 流避免连续命中。
+    // v2.8.92：唤醒声纹降级为 shadow（只记日志，恒放行）。
+    // v2.8.91 真机实测：真实链路（远场 + 放歌背景）本人分数只有 0.09~0.45，
+    // 0.60 硬拦把本人全部拒掉（用户喊猪没用）。KWS 命中本身已是一道声学匹配，
+    // 拦截交给执行闸门（SPK_GATE_DELTA 灰区）；shadow 日志攒够真实分布后再校准。
     if (this.speaker && this.speaker.hasProfile()) {
-      const ok = await this.speaker.isOwner(this.mergeChunks(this.speakerBuf), SAMPLE_RATE)
-      if (!ok) {
-        this.rotateKws()
-        this.log('[voice] wake rejected by speaker verifier')
-        return
-      }
+      try { await this.speaker.isOwner(this.mergeChunks(this.speakerBuf), SAMPLE_RATE) } catch { /* shadow 忽略 */ }
     }
     // v2.8.71：唤醒命中后必须换一条**新的** KWS 流。
     // 同一条流命中过一次之后，后续整段音频全部漏检；只有 createStream() 换新流才 4/4 全中。
@@ -784,12 +812,13 @@ class VoiceEngine {
       // v2.8.91：指令窗执行闸门。误唤醒（噪声/歌词 KWS 误中）后开窗，
       // 窗内的环境音/别人说话被识别成「下一首/暂停」会直接执行——用户主诉的
       // 「没人喊猪、后续指令也误判」就是这条链。有效意图在执行前必须再过一次
-      // 声纹：非本人/纯背景音不执行也不提示。灰区放行（阈值 -0.10），
-      // 避免放歌场景本人分数波动（实测 0.47~0.68）误拒；分数记日志，下轮校准。
+      // 声纹闸门：非本人/纯背景音不执行也不提示。
+      // v2.8.92：拦截线放宽到 threshold-0.35=0.25（本人真实链路 0.2~0.45，
+      // 纯背景 0.09~0.2，见 SPK_GATE_DELTA 注释）；唤醒声纹已 shadow，这是唯一的声纹拦截。
       if (this.speaker && this.speaker.hasProfile() &&
           intent.action !== 'empty' && intent.action !== 'unknown' && intent.action !== 'error') {
-        const sc = await this.speaker.score(merged || this.mergeChunks(chunks), SAMPLE_RATE)
-        if (sc != null && sc < this.speaker.threshold - 0.10) {
+        const sc = await this.gateScore(merged || this.mergeChunks(chunks))
+        if (sc != null && sc < this.speaker.threshold - SPK_GATE_DELTA) {
           this.log('[voice] ' + mode + ' 指令被声纹拒识 score=' + sc.toFixed(4) + ' text=' + JSON.stringify(text))
           this.finishing = false
           this.speculating = false

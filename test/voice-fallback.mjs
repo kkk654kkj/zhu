@@ -126,7 +126,7 @@ engine.cancelCommand()
 await sleep(300)
 
 // 有档案 + 非本人（isOwner 恒 false）：一切兜底命中都必须静默丢弃
-engine.speaker = { hasProfile: () => true, threshold: 0.6, score: async () => 0.3, isOwner: async () => false }
+engine.speaker = { hasProfile: () => true, threshold: 0.6, score: async () => 0.1, isOwner: async () => false }
 async function fbCase(text, speechMs = 900) {
   engine.mode = 'idle'
   events = []
@@ -135,20 +135,21 @@ async function fbCase(text, speechMs = 900) {
   return events
 }
 {
+  // v2.8.92：唤醒声纹 shadow——歌词误判会开窗（无副作用），但绝不能执行
   const e = await fbCase('竹林深处')
-  ok('非本人：歌词「竹林深处」不开窗不执行', e.length === 0, JSON.stringify(e))
+  ok('非本人：歌词「竹林深处」不执行（最多开窗）', e.filter((x) => x.ev === 'rec').length === 0, JSON.stringify(e))
 }
 {
   const e = await fbCase('朱丽叶')
-  ok('非本人：歌词「朱丽叶」不开窗不执行', e.length === 0, JSON.stringify(e))
+  ok('非本人：歌词「朱丽叶」不执行（最多开窗）', e.filter((x) => x.ev === 'rec').length === 0, JSON.stringify(e))
 }
 {
   const e = await fbCase('主静音')
-  ok('非本人：「主静音」同音命中也被声纹拦下', e.length === 0, JSON.stringify(e))
+  ok('非本人：「主静音」被执行闸门拦下（score 0.1<0.25）', e.filter((x) => x.ev === 'rec').length === 0, JSON.stringify(e))
 }
 {
   const e = await fbCase('逐步推进')
-  ok('非本人：小模型误分类「逐步推进」不执行', e.length === 0, JSON.stringify(e))
+  ok('非本人：小模型误分类「逐步推进」不执行', e.filter((x) => x.ev === 'rec').length === 0, JSON.stringify(e))
 }
 
 // 无档案（fail-open）：验证判定层与闸门放行链
@@ -187,14 +188,14 @@ engine.speaker = realSpeaker
 // ⑤ 指令窗执行闸门：窗内识别出有效指令时必须过声纹（灰区 0.5 起步）
 engine.decodeSamples = async () => '猪切割'
 {
-  engine.speaker = { hasProfile: () => true, threshold: 0.6, score: async () => 0.3, isOwner: async () => true }
+  engine.speaker = { hasProfile: () => true, threshold: 0.6, score: async () => 0.2, isOwner: async () => true }
   engine.mode = 'idle'
   events = []
   engine.beginCommand('wake')
   engine.cmdChunks = [wav.subarray(0, 16000)]
   engine.cmdSamples = 16000
   await engine.finishCommand()
-  ok('窗内声纹低分（0.3<0.5）不执行指令', events.filter((x) => x.ev === 'rec').length === 0, JSON.stringify(events))
+  ok('窗内声纹低分（0.2<0.25）不执行指令', events.filter((x) => x.ev === 'rec').length === 0, JSON.stringify(events))
 }
 {
   engine.speaker.score = async () => 0.9
@@ -209,7 +210,7 @@ engine.decodeSamples = async () => '猪切割'
 }
 {
   // 窗内小模型兜底路径（strict 拒识后 model 命中）同样受声纹闸门约束
-  engine.speaker.score = async () => 0.3
+  engine.speaker.score = async () => 0.2
   engine.mode = 'idle'
   events = []
   engine.decodeSamples = async () => '逐步推进'
