@@ -101,4 +101,15 @@ fs.writeFileSync(profile, JSON.stringify({
   ok('score() 无档案返回 null', await new SpeakerVerifier({ app: { isPackaged: false, getAppPath: () => ROOT, getPath: () => path.join(TMP, 'no-profile') }, log: () => {} }).score(samples, 16000) === null)
 }
 
+{
+  // v2.8.94：ensureReady 的日志只在真正加载模型时打一次，缓存命中不再刷日志
+  const lines = []
+  const v = new SpeakerVerifier({ app, log: (s) => lines.push(s) })
+  v.extractor = { fake: true }
+  v.profile = { threshold: 0.6 }
+  await v.ensureReady()
+  await v.ensureReady()
+  ok('ensureReady 缓存命中不刷日志', lines.filter((s) => s.includes('[speaker] ensureReady')).length === 0)
+}
+
 console.log('全部通过（' + pass + ' 项）')

@@ -59,7 +59,6 @@ class SpeakerVerifier {
   }
 
   ensureReady() {
-    this.log('[speaker] ensureReady profile=' + profilePath(this.app))
     if (!this.hasProfile()) {
       this.enabled = false
       return Promise.resolve(false)
@@ -69,6 +68,8 @@ class SpeakerVerifier {
       return Promise.resolve(true)
     }
     if (this.loading) return this.loading
+    // v2.8.94：只在真正加载模型时打一条；放这里避免每次 score() 都刷日志
+    this.log('[speaker] ensureReady profile=' + profilePath(this.app))
     this.loading = (async () => {
       try {
         this.sherpa = require('sherpa-onnx-node')
