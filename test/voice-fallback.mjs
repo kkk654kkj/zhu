@@ -221,6 +221,26 @@ engine.decodeSamples = async () => '猪切割'
   const r = events.filter((x) => x.ev === 'rec')
   ok('窗内小模型误分类被声纹闸门拦下（不执行 seek）', r.length === 0 || r[0].action !== 'seek', JSON.stringify(events))
 }
+// ⑥ v2.8.92 审查 P2-3：同一段只许执行一次
+// reportWake 按 segStartAt 去重，注释写明「收句时别再报第二遍」，但直接执行分支
+// 曾丢弃返回值——偷跑已 emit 后，fireFallback 的 150ms 重试会带着同一个
+// segStartAt 再走一遍，指令被执行两次（例如「下一首」跳两首）。
+{
+  engine.speaker = realSpeaker      // 无档案 → 闸门放行，专测去重契约
+  engine.decodeSamples = async () => '猪切割'
+  const segStart = 777000
+  engine.mode = 'idle'
+  engine.fbWokeSeg = 0
+  events = []
+  await engine.tryFallbackWake(seg, 900, false, segStart)   // 偷跑：先执行
+  const first = events.filter((x) => x.ev === 'rec').length
+  engine.mode = 'idle'
+  await engine.tryFallbackWake(seg, 900, false, segStart)   // 收句重试：同一段
+  const total = events.filter((x) => x.ev === 'rec').length
+  ok('同一段重复进入只执行一次（reportWake 去重生效）',
+    first === 1 && total === 1, `first=${first} total=${total}`)
+}
+
 engine.speaker = realSpeaker
 engine.decodeSamples = realDecode
 console.log(fail ? `\n${pass} 通过 / ${fail} 失败` : `\n全部通过（${pass} 项）`)

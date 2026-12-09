@@ -592,7 +592,9 @@ class VoiceEngine {
         return
       }
       if (early) this.resetFallback() // 偷跑命中：这一段已经用掉了，别再收一次
-      this.reportWake(segStartAt)
+      // v2.8.92 审查 P2-3：reportWake 是这一段唯一的去重开关，返回值必须看。
+      // 偷跑分支已经 emit 过时，150ms 重试/收句走到这里不能再执行第二遍指令。
+      if (!this.reportWake(segStartAt)) return
       this.emit('voice:recognized', { text, intent, source: 'asr' })
     } catch (err) {
       this.log('[voice] fallback 识别失败: ' + ((err && err.message) || err))
