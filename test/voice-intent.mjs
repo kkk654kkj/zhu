@@ -124,4 +124,31 @@ assert.equal(hasWakeLoose('他叫朱丽叶'), false)  // 家族字不在句首
 assert.equal(stripPolite('嗯猪下一首'), '猪下一首')
 assert.equal(stripPolite('那个那个猪'), '猪')
 
-console.log('voice-intent: ' + cases.length + ' cases passed')
+// v2.8.95：负样例回归——歧义同音不再全局替换，正常话不得误判成指令
+// （「七个亿 / 阴凉处 / 逐步推进 / 祝你好运 / 竹林深处 / 句中含指令词」全族）
+const negativeCases = [
+  ['猪七个亿', 'unknown'],        // 旧版会归一成「切歌亿」→ 误切歌
+  ['猪七个亿的收入', 'unknown'],
+  ['猪上移窗口', 'unknown'],      // 旧版会归一成「上一窗口」→ 误上一首
+  ['猪穿一件上衣', 'unknown'],
+  ['猪阴凉处真舒服', 'unknown'],  // 旧版会归一成「音量处」
+  ['猪音亮的地方', 'unknown'],    // 「音亮」后无调值动词 → 不是音量指令
+  ['猪竹林深处', 'unknown'],      // loose 唤醒固有歧义，指令层必须判不出
+  ['猪逐步推进', 'unknown'],
+  ['猪祝你好运', 'unknown'],
+  ['猪这首歌的下一首歌词', 'unknown'], // 句中含「下一首」二字窗 → strict 滑窗必须判不出
+  ['猪他说暂停了', 'unknown']
+]
+for (const [text, action] of negativeCases) {
+  // strict=true：引擎执行层（唤醒后真要执行）走严格解析，负样例按这条口径验收
+  const r = parseVoiceCommand(text, { strict: true })
+  assert.equal(r.action, action, '负样例: ' + text + ' -> ' + r.action)
+}
+// 正样例不回归：歧义同音在真指令语境下仍然能认
+assert.equal(parseVoiceCommand('猪七个').action, 'next')
+assert.equal(parseVoiceCommand('猪上衣').action, 'prev')
+assert.equal(parseVoiceCommand('猪阴凉调到三十').action, 'volume')
+assert.equal(parseVoiceCommand('猪单区循环').action, 'mode')
+assert.equal(parseVoiceCommand('猪音亮调到三十').action, 'volume')
+
+console.log('voice-intent: ' + (cases.length + negativeCases.length) + ' cases passed (含 ' + negativeCases.length + ' 负样例)')

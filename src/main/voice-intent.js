@@ -9,6 +9,14 @@
  *   ② 常用五个动作（下一首 / 上一首 / 切歌 / 继续播放 / 暂停播放）改成「词表 + 编辑距离」两级：
  *      先精确，再容忍 1 个字的增删改（levenshtein），所以「下首」「切各」「继续播」都能中；
  *   ③ 词表只覆盖这几个高频动作，其余（音量/模式/收藏/点歌）仍走精确规则，免得乱认。
+ *
+ * v2.8.95：同音表拆两级。旧版把「七个→切歌」「上移/上衣→上一」「阴凉→音量」
+ * 这些**有正常含义的词**做全局替换，任何含「七个亿」「阴凉处」的正常话都会被
+ * 改写成指令候选 → 滑窗误命中。现在：
+ *   - SAFE_HOMOPHONES：只在指令语境下合法的乱码同音（切割→切歌），保留全局归一；
+ *   - AMBIGUOUS_HOMOPHONES：有正常含义的同音（七个、上移、阴凉…），只在
+ *     matchAction / matchActionInText 比对候选时临时归一（normalizeForCommand），
+ *     全局 normalize 不再碰它们。唤醒判断（hasWakeWord 等）也不归一歧义词。
  */
 
 const DIGITS = {
@@ -28,15 +36,14 @@ const WAKE_WORDS = [
  * 每条按出现顺序执行；长词在前。
  */
 const HOMOPHONES = [
-  // 切歌家族（真机实测：切歌 → 切割 / 七个）
+  // 切歌家族（真机实测：切歌 → 切割 / 七个）。注意「七个」有正常含义，
+  // v2.8.95 起移入 AMBIGUOUS_HOMOPHONES，只在指令比对时归一，全局替换不再做。
   [/切割|切哥|切戈|切各|切个|七割/g, '切歌'],
-  [/七个|七哥|七各/g, '切歌'],
   [/换手歌|换收歌|换首哥|换守歌/g, '换首歌'],
   [/条过|跳锅|挑过/g, '跳过'],
   // 上下曲
   [/上一瘦|上一受|上一手|上一收|上一守|上一寿|上一搜/g, '上一首'],
   [/下一瘦|下一受|下一手|下一收|下一守|下一寿|下一搜/g, '下一首'],
-  [/上衣|上移|上义|上亿/g, '上一'],
   [/上一取|上一区|上一趋/g, '上一曲'],
   [/下一取|下一区|下一趋/g, '下一曲'],
   // 播放 / 暂停 / 停止
@@ -46,12 +53,10 @@ const HOMOPHONES = [
   [/继需|继旭/g, '继续'],
   [/继续波放|继续播方|继续放|接着放|接着播|继续播/g, '继续播放'],
   // 音量 / 静音
-  [/音亮|音良|因量|阴凉/g, '音量'],
   [/声因/g, '声音'],
   [/净音|静因|净因|静阴/g, '静音'],
   // 模式
   [/谁机|随几/g, '随机'],
-  [/单区|单取|单去/g, '单曲'],
   [/顺旭/g, '顺序'],
   [/列标/g, '列表'],
   // 收藏 / 快进快退 / 点歌
@@ -62,11 +67,34 @@ const HOMOPHONES = [
   [/来一手|来收|来受/g, '来一首']
 ]
 
+/**
+ * v2.8.95：歧义同音——源词本身有正常含义，全局替换会把正常话改成指令。
+ * （「七个亿」→「切歌亿」、「上移窗口」→「上一窗口」、「阴凉处」→「音量处」）
+ * 只在 matchAction / matchActionInText 比对指令候选时经 normalizeForCommand 临时归一。
+ */
+const AMBIGUOUS_HOMOPHONES = [
+  [/七个|七哥|七各/g, '切歌'],
+  [/换手歌|换收歌|换首哥|换守歌/g, '换首歌'],
+  [/上衣|上移|上义|上亿/g, '上一'],
+  [/音亮|音良|因量|阴凉/g, '音量'],
+  [/单区|单取|单去/g, '单曲']
+]
+
 function normalize(text) {
   let s = String(text || '')
     .replace(/[，。！？、,.!?\s~～\-—…：:；;]/g, '')
     .replace(/[「」『』“”"']/g, '')
   for (const [re, to] of HOMOPHONES) s = s.replace(re, to)
+  return s
+}
+
+/**
+ * v2.8.95：指令比对专用归一——在 normalize 之上追加歧义同音表。
+ * 只在 matchAction / matchActionInText 找候选时用；全局 normalize / 唤醒判断不碰。
+ */
+function normalizeForCommand(text) {
+  let s = normalize(text)
+  for (const [re, to] of AMBIGUOUS_HOMOPHONES) s = s.replace(re, to)
   return s
 }
 
@@ -229,7 +257,8 @@ function levenshtein(a, b) {
  * @returns {{action:string, how:string}|null}
  */
 function matchAction(body) {
-  const s = trimTail(body)
+  // v2.8.95：比对时才归一歧义同音（七个→切歌等），调用方传入的 body 保持原文
+  const s = trimTail(normalizeForCommand(body))
   if (!s) return null
   // ① 精确：长词优先；单字只在整句就是它时才算
   let best = null
@@ -264,7 +293,10 @@ function matchAction(body) {
  * 只容忍 1 个字的差；长句（>8 字）里要求窗口至少 3 个字，避免被 2 个字的巧合糊到。
  * @returns {{action:string, how:string, win:string}|null}
  */
-function matchActionInText(s) {
+function matchActionInText(rawBody) {
+  if (!rawBody) return null
+  // v2.8.95：滑窗前先做指令级归一（歧义同音在这里才展开成指令词）
+  const s = normalizeForCommand(rawBody)
   if (!s) return null
   const allow2 = s.length <= 8
   let best = null
@@ -278,9 +310,11 @@ function matchActionInText(s) {
           if (Math.abs(w.length - win.length) > 1) continue
           const d = levenshtein(win, w)
           if (d > 1) continue
-          const score = d * 10 + (s.length - win.length)
+          // score 里加上右余量奖励贴边窗口，否则句中巧合与句首指令同分时选不准
+          const rightSlack = s.length - (i + len)
+          const score = d * 10 + (s.length - win.length) + rightSlack
           if (!best || score < best.score) {
-            best = { action: a.action, how: 'window', score, win, dist: d, slack: s.length - win.length, len: w.length, cands: [{ action: a.action, how: 'window', d: score, dist: d }] }
+            best = { action: a.action, how: 'window', score, win, dist: d, pos: i, rightSlack, slack: s.length - win.length, len: w.length, cands: [{ action: a.action, how: 'window', d: score, dist: d }] }
           } else if (score === best.score) {
             best.cands.push({ action: a.action, how: 'window', d: score, dist: d })
             if (best.action !== a.action) best.tied = true
@@ -293,27 +327,71 @@ function matchActionInText(s) {
   if (best.tied) {
     const picked = pickCandidate(best.cands || [], s)
     if (!picked) return null
-    return { action: picked.action, how: picked.how, win: best.win, dist: best.dist, slack: best.slack }
+    return { action: picked.action, how: picked.how, win: best.win, dist: best.dist, pos: best.pos, rightSlack: best.rightSlack, slack: best.slack }
   }
-  return { action: best.action, how: best.how, win: best.win, dist: best.dist, slack: best.slack }
+  return { action: best.action, how: best.how, win: best.win, dist: best.dist, pos: best.pos, rightSlack: best.rightSlack, slack: best.slack }
 }
 
 /**
  * v2.8.88：严格模式给「唤醒后真要执行」用。
  * 旧规则的编辑距离/滑窗太宽，放歌时歌词混进一句就能误命中「下一首 / 暂停」。
  * 这里只放宽经过实测的同音家族（已由 HOMOPHONES 归一），对「差一个字 + 长句滑窗」一律拒绝。
+ * v2.8.95：滑窗收紧——
+ *   ① dist=0 的精确窗口也要求 slack<=2（指令词必须贴近句首/句尾），句中夹「下一首/暂停」
+ *      的歌词、聊天不再命中；
+ *   ② 2 字窗口只认整句就是它（len>=3 才允许 slack）；
+ *   ③ dist=1 的近似窗口要求句首或句尾贴边（pos==0 或 pos+len==s.length）。
+ * v2.8.95b：exact 也要限位——歧义同音归一（七个亿→切歌亿）后 includes 会拿到
+ * 「假 exact」，句中包含指令词的歌词/聊天（「这首歌的下一首歌词」）同样不该执行。
+ * 规则与滑窗同构：指令词必须贴边（pos<=1 或 rightSlack==0 或 slack<=1），
+ * 2 字指令词只认整句（exact1）或贴边 slack==0。
  */
 function strictHit(hit, body) {
   if (!hit) return null
-  if (hit.how === 'exact' || hit.how === 'exact1') return hit
+  if (hit.how === 'exact' || hit.how === 'exact1') {
+    if (hit.how === 'exact1') return hit // 整句就是指令词（含单字），最高置信
+    // v2.8.95b：句尾语气词先剥掉再算贴边（matchAction 内部用 trimTail 归一过，
+    // 这里保持同一口径，否则「切歌吧」会因尾巴多一个「吧」被误判句中夹带）
+    const s = trimTail(normalizeForCommand(body))
+    const w = hit.win || hit.word || null
+    // matchAction 的 exact 没有 win：用 literal 词反查位置
+    let pos = 0, rightSlack = 0, slack = s.length - (hit.len || 0)
+    if (w && hit.len) {
+      const i = s.indexOf(w)
+      if (i >= 0) { pos = i; rightSlack = s.length - (i + w.length) }
+    } else if (hit.len) {
+      // 找不到具体词时退化为贴边判定：长度吃掉大半句才算
+      if (slack <= 0) return hit
+      // 句中夹带（歌词/聊天「这首歌的下一首歌词」）→ 拒，与滑窗规则同构：
+      // slack>0 且整句不是指令词本身，一律不算 exact
+      return null
+    }
+    const len = hit.len || 0
+    if (len >= 3 && (pos <= 1 || rightSlack === 0 || slack <= 1)) return hit
+    if (len === 2 && (pos <= 1 || rightSlack === 0 || slack === 0)) return hit
+    return null
+  }
   // 同音家族已由 HOMOPHONES 归一成 exact；剩下的「差一个字」一律不猜，歌词/闲聊最容易在这里误中。
   if (hit.how === 'fuzzy') return null
   if (hit.how === 'window') {
-    const len = (hit.win || '').length
+    const win = hit.win || ''
+    const len = win.length
     const dist = hit.dist == null ? 1 : hit.dist
     const slack = hit.slack == null ? 0 : hit.slack
-    if (dist === 0 && len >= 2) return hit
-    if (dist === 1 && len >= 3 && slack <= 1) return hit
+    // v2.8.95：pos = win 在归一句中的起点（matchActionInText 现在直接带出）
+    const pos = hit.pos == null ? 0 : hit.pos
+    const rightSlack = hit.rightSlack == null ? Math.max(0, slack) : hit.rightSlack
+    if (dist === 0) {
+      if (len >= 3 && slack <= 2) return hit
+      if (len === 2 && slack === 0) return hit // 2 字指令只有整句才算
+      return null
+    }
+    if (dist === 1 && len >= 3 && slack <= 1) {
+      // 近似命中必须贴边：句首（pos<=1，容忍一个语气字）或句尾（rightSlack===0）。
+      // v2.8.95b：句首贴边也要 rightSlack===0——「上移窗口」归一成「上一窗口」，
+      // 窗口「上一窗」贴句首但后面跟「口」，是正常话；真指令剥唤醒后窗口右边没字。
+      if (pos <= 1 && rightSlack === 0) return hit
+    }
     return null
   }
   return hit
@@ -355,20 +433,24 @@ function parseVoiceCommand(text, opts = {}) {
   if (/(静音|闭嘴|别出声)/.test(body)) return { action: 'mute', raw }
 
   const vol = numberFrom(body)
-  if (/(音量|声音)/.test(body)) {
-    if (/(调到|设为|设置成|到)/.test(body) && vol != null) {
+  // v2.8.95：音量语义判定用指令级归一（音亮/阴凉→音量只在比对时展开，不能全局替换，
+  // 否则「阴凉处」这种正常话会被误改成音量指令），与 matchAction 的归一范围保持一致。
+  const cmdBody = normalizeForCommand(body)
+  if (/(音量|声音)/.test(cmdBody)) {
+    if (/(调到|设为|设置成|到)/.test(cmdBody) && vol != null) {
       return { action: 'volume', value: vol / 100, raw }
     }
-    if (/(调大|增大|提高|大声|高一点|大一点|加)/.test(body)) {
+    if (/(调大|增大|提高|大声|高一点|大一点|加)/.test(cmdBody)) {
       return { action: 'volumeUp', value: vol == null ? 0.1 : Math.min(0.3, vol / 100), raw }
     }
-    if (/(调小|减小|降低|小声|低一点|小一点|减)/.test(body)) {
+    if (/(调小|减小|降低|小声|低一点|小一点|减)/.test(cmdBody)) {
       return { action: 'volumeDown', value: vol == null ? 0.1 : Math.min(0.3, vol / 100), raw }
     }
   }
 
   for (const [re, mode] of MODE_WORDS) {
-    if (re.test(body) && /(模式|播放|循环|随机|单曲|顺序|列表)/.test(body)) {
+    // v2.8.95：模式判定同样用指令级归一（单区→单曲），原文 body 不动
+    if (re.test(cmdBody) && /(模式|播放|循环|随机|单曲|顺序|列表)/.test(cmdBody)) {
       return { action: 'mode', value: mode, raw }
     }
   }

@@ -1,7 +1,7 @@
 {
   "name": "lx-player",
-  "version": "2.8.94",
-  "description": "猪专属播放器（本地音乐播放器，参考洛雪音乐助手）",
+  "version": "2.8.95",
+  "description": "鐚笓灞炴挱鏀惧櫒锛堟湰鍦伴煶涔愭挱鏀惧櫒锛屽弬鑰冩礇闆煶涔愬姪鎵嬶級",
   "main": "src/main/main.js",
   "author": "local",
   "license": "MIT",

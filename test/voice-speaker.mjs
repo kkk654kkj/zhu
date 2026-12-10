@@ -46,7 +46,7 @@ function embed(samples) {
   st.acceptWaveform({ sampleRate: 16000, samples })
   if (st.inputFinished) st.inputFinished()
   assert.ok(ex.isReady(st), '测试音频太短')
-  const v = ex.compute(st)
+  const v = ex.compute(st, false)
   let s = 0
   for (const x of v) s += x * x
   const d = Math.sqrt(s) || 1

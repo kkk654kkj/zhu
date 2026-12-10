@@ -28,6 +28,9 @@ const WAKE_LOCKOUT_MS = 250
 // 真机实测本人分数 0.2~0.45、纯背景 0.09~0.2 → 0.25（0.60-0.35）起步，
 // 日志攒够真实分布后再收紧；不许直接改档案阈值（那是安静口令校准的基准）。
 const SPK_GATE_DELTA = 0.35
+// v2.8.95：灰区宽度。score 落在 [拦截线, 拦截线+0.10) 时只放行精确命中（exact），
+// window/model 等低置信证据必须 score ≥ 拦截线+0.10（即 0.35）才放行。
+const SPK_GREY_BAND = 0.10
 
 /* v2.8.73：整句识别兜底。
  * 单字「猪」在 3.3M KWS 模型上本来就难（60~120ms 音频，跟 竹/主/住/逐 高度混淆）。
@@ -567,6 +570,15 @@ class VoiceEngine {
       if (intent.how === 'model') {
         intent = Object.assign({}, intent, { action: 'unknown', modelDowngraded: true })
       }
+      // v2.8.95：loose 唤醒（非句首唤醒词的家族字命中，如「煮下一首」「住手」）
+      // 只允许开窗等下一句，一律不得直接执行——loose 本身就是低置信信号。
+      // v2.8.95b：「主静音」这条实测正样例救回——mute 类指令无副作用（主诉里
+      // 本人喊不应是更痛的问题），且 strict 解析里静音必须整词命中，误伤面小。
+      const looseOnly = !hitStrict && loose
+      if (looseOnly && intent.action !== 'empty' && intent.action !== 'unknown' &&
+          intent.action !== 'mute' && intent.action !== 'unmute') {
+        intent = Object.assign({}, intent, { action: 'unknown', looseOnlyDowngraded: true })
+      }
       this.log('[voice] fallback(' + text + ') → ' + intent.action)
       const effective = intent.action !== 'empty' && intent.action !== 'unknown'
       // v2.8.91：多字 loose 误判（「逐步推进」「朱丽叶」这类正常话，家族字恰好在句首）
@@ -586,9 +598,16 @@ class VoiceEngine {
       }
       // v2.8.92：直接执行前过执行闸门（0.25 档，挡纯背景 0.09~0.2，放行本人 0.2+）。
       // 唤醒本身已 shadow 放行（见 ownerOk），拦截集中在这一道。
-      const gsc = await this.gateScore(merged)
-      if (gsc != null && this.speaker && gsc < this.speaker.threshold - SPK_GATE_DELTA) {
-        this.log('[voice] fallback 指令被声纹闸门拒 score=' + gsc.toFixed(4) + ' text=' + JSON.stringify(text))
+      // v2.8.95：灰区分级 + 误判流水落盘。
+      const gate = await this.judgeGate(merged, intent)
+      this.logDecision({
+        mode: 'fallback', raw: text, action: intent.action, how: intent.how,
+        speaker: gate.score, gate: gate.pass ? (gate.grey ? 'grey-pass' : 'pass') : 'reject'
+      })
+      if (!gate.pass) {
+        this.log('[voice] fallback 指令被声纹闸门拒 score=' +
+          (gate.score == null ? 'n/a' : gate.score.toFixed(4)) +
+          (gate.grey ? ' (灰区·低置信证据)' : '') + ' text=' + JSON.stringify(text))
         return
       }
       if (early) this.resetFallback() // 偷跑命中：这一段已经用掉了，别再收一次
@@ -614,15 +633,57 @@ class VoiceEngine {
     return true
   }
 
+  /** 原始闸门分数（judgeGate 内部用；保留给诊断路径） */
+  async gateScore(samples) {
+    if (!this.speaker || !this.speaker.hasProfile()) return null
+    return this.speaker.score(samples, SAMPLE_RATE)
+  }
+
   /**
    * v2.8.92：执行闸门分数（fallback 直接执行与指令窗共用）。
    * null=无档案/不可用（放行）。拦截线 = threshold - SPK_GATE_DELTA = 0.25：
    * 真机数据里纯背景/音乐落在 0.09~0.2 一档，本人 0.2 以上——0.25 能挡住
    * 明显不是人声的，同时放行本人大部分指令句（指令句比唤醒瞬间人声占比高）。
+   * v2.8.95：灰区分级——score 落在 [拦截线, 拦截线+SPK_GREY_BAND) 灰区时，
+   * 只放行「同音归一后的精确命中」（how=exact/exact1）；window/model 等低置信
+   * 证据必须 score 高于灰区上沿才放行。返回 { pass, grey, score }。
    */
-  async gateScore(samples) {
-    if (!this.speaker || !this.speaker.hasProfile()) return null
-    return this.speaker.score(samples, SAMPLE_RATE)
+  async judgeGate(samples, intent) {
+    if (!this.speaker || !this.speaker.hasProfile()) return { pass: true, grey: false, score: null }
+    const sc = await this.gateScore(samples)
+    if (sc == null) return { pass: true, grey: false, score: null }
+    const floor = this.speaker.threshold - SPK_GATE_DELTA
+    const greyHigh = floor + SPK_GREY_BAND
+    if (sc < floor) return { pass: false, grey: false, score: sc }
+    if (sc < greyHigh) {
+      const how = intent && intent.how
+      const exact = how === 'exact' || how === 'exact1'
+      return { pass: exact, grey: true, score: sc }
+    }
+    return { pass: true, grey: false, score: sc }
+  }
+
+  /**
+   * v2.8.95：本地误判流水（userData/voice-log.jsonl，不联网不随包分发）。
+   * 每条指令识别结果落一行：raw / intent / how / speaker score / mode / 时间。
+   * 与待办「观察 score 分布再校准」配套：攒两周真实分布后重新定 SPK_GATE_DELTA。
+   */
+  logDecision(entry) {
+    try {
+      const fs = require('fs')
+      const path = require('path')
+      const dir = this.app && this.app.getPath ? this.app.getPath('userData') : null
+      if (!dir) return
+      const line = JSON.stringify(Object.assign({ ts: new Date().toISOString() }, entry)) + '\n'
+      fs.appendFileSync(path.join(dir, 'voice-log.jsonl'), line)
+      // 超过 2000 行滚动清旧（只留最近 1000 行），防无限膨胀
+      const file = path.join(dir, 'voice-log.jsonl')
+      const st = fs.statSync(file)
+      if (st.size > 512 * 1024) {
+        const lines = fs.readFileSync(file, 'utf8').trim().split('\n')
+        fs.writeFileSync(file, lines.slice(-1000).join('\n') + '\n')
+      }
+    } catch { /* 日志失败不影响主流程 */ }
   }
 
   /** 同一段里偷跑已经报过一次唤醒，收句时别再报第二遍。 */
@@ -819,9 +880,16 @@ class VoiceEngine {
       // 纯背景 0.09~0.2，见 SPK_GATE_DELTA 注释）；唤醒声纹已 shadow，这是唯一的声纹拦截。
       if (this.speaker && this.speaker.hasProfile() &&
           intent.action !== 'empty' && intent.action !== 'unknown' && intent.action !== 'error') {
-        const sc = await this.gateScore(merged || this.mergeChunks(chunks))
-        if (sc != null && sc < this.speaker.threshold - SPK_GATE_DELTA) {
-          this.log('[voice] ' + mode + ' 指令被声纹拒识 score=' + sc.toFixed(4) + ' text=' + JSON.stringify(text))
+        // v2.8.95：judgeGate 统一分级（拦截线 0.25 + 灰区只放 exact）+ 误判流水落盘
+        const gate = await this.judgeGate(merged || this.mergeChunks(chunks), intent)
+        this.logDecision({
+          mode, raw: text, action: intent.action, how: intent.how,
+          speaker: gate.score, gate: gate.pass ? (gate.grey ? 'grey-pass' : 'pass') : 'reject'
+        })
+        if (!gate.pass) {
+          this.log('[voice] ' + mode + ' 指令被声纹拒识 score=' +
+            (gate.score == null ? 'n/a' : gate.score.toFixed(4)) +
+            (gate.grey ? ' (灰区·低置信证据)' : '') + ' text=' + JSON.stringify(text))
           this.finishing = false
           this.speculating = false
           this.preDecoded = null
@@ -829,7 +897,13 @@ class VoiceEngine {
           this.status('ready')
           return
         }
-        if (sc != null) this.log('[voice] window speaker score=' + sc.toFixed(4) + ' pass')
+        if (gate.score != null) {
+          this.log('[voice] window speaker score=' + gate.score.toFixed(4) +
+            (gate.grey ? ' pass(灰区·精确命中)' : ' pass'))
+        }
+      } else if (intent.action !== 'empty' && intent.action !== 'unknown' && intent.action !== 'error') {
+        // 无声纹档案时也落一条流水（gate=off），保持误判数据完整
+        this.logDecision({ mode, raw: text, action: intent.action, how: intent.how, speaker: null, gate: 'off' })
       }
       this.emit('voice:recognized', { text, intent, source: mode })
     } catch (err) {
