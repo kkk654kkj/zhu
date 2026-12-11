@@ -1,7 +1,7 @@
 # ---- 依赖 ----
 node_modules/
 
-# ---- 运行数据 / 日志（成品目录里的 data\ 不入库）----
+# ---- 运行数据 / 日志（成品目录里�?data\ 不入库）----
 data/
 *.log
 *.old.log
@@ -28,3 +28,7 @@ out/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# ---- ����̽�� / ������ʱĿ¼ ----
+.tmp-test/
+test/_probe/
