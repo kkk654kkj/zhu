@@ -1102,7 +1102,8 @@ function main() {
       /if \(this\.finishing\) return[\s\S]{0,160}?clearTimeout\(this\.cmdTimer\)/.test(engine71) &&
       /this\.finishing = false/.test(engine71))
     ok('v2.8.71/2.8.72：唤醒命中与指令收工都换新 KWS 流（同一条流命中过之后整段漏检）',
-      /onWake\(keyword\) \{[\s\S]{0,900}?this\.rotateKws\(\)/.test(engine71) &&
+      // v2.8.96：onWake 里加了声纹拦截，rotateKws 距离变远——窗口放宽到 1400
+      /onWake\(keyword\) \{[\s\S]{0,1400}?this\.rotateKws\(\)/.test(engine71) &&
       /rotateKws\(\) \{[\s\S]{0,120}?if \(!this\.kws\) return[\s\S]{0,400}?this\.kws\.createStream\(\)/.test(engine71) &&
       /this\.rotateKws\(\)[\s\S]{0,120}?this\.status\('ready'\)/.test(engine71) &&
       !/KWS_ROTATE_SAMPLES/.test(engine71) &&
@@ -1143,8 +1144,9 @@ function main() {
       fs.existsSync(path.join(ROOT, 'src/assets/voice/intent/intent-model.json')))
     ok('v2.8.90：本地声纹排他（档案只在 userData）',
       /VOICE_SPEAKER = require\('.\/voice-speaker'\)/.test(engine71) &&
-      /this\.speaker\.isOwner\(this\.mergeChunks\(this\.speakerBuf\)/.test(engine71) &&
-      /this\.speaker\.isOwner\(merged, SAMPLE_RATE\)/.test(engine71) &&
+      // v2.8.96：唤醒/开窗路径从 shadow isOwner 改为 score() 硬拦（低分静默丢弃）
+      /this\.speaker\.score\(merged, SAMPLE_RATE\)/.test(engine71) &&
+      /this\.speaker\.score\(merged, SAMPLE_RATE\)/.test(engine71) &&
       fs.existsSync(path.join(ROOT, 'src/assets/voice/speaker/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx')) &&
       !/voice-speaker\.json[\s\S]{0,400}assets\/voice/.test(engine71))
     ok('v2.8.77/2.8.78：多流错位唤醒 + 兜底 180ms 起收',
@@ -1243,7 +1245,8 @@ function main() {
       wakeRun.status === 0, (wakeRun.stdout || '').trim().split('\n').slice(-1)[0])
     ok('v2.8.71：唤醒灵敏度上限压在 boost 2.6（实测 3.2 会四条全哑）',
       /keywordsScore: \+\(0\.9 \+ level \* 0\.34\)/.test(engine71) &&
-      /keywordsThreshold: \+\(0\.42 - level \* 0\.075\)/.test(engine71) &&
+      // v2.8.96：阈值曲线抬底（5 档 0.045→0.12，风扇噪声不再随便过）
+      /keywordsThreshold: \+\(0\.27 - level \* 0\.03\)/.test(engine71) &&
       /zh ū @猪/.test(kw71) &&
       /@小猪小猪小猪/.test(kw71) && /@小猪/.test(kw71) && !/:\d/.test(kw71))
     ok('v2.8.71/2.8.75：麦克风关降噪与浏览器增益，软件增益由主进程做',

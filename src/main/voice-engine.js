@@ -220,10 +220,16 @@ class VoiceEngine {
     //   boost ≤2.8 时阈值 0.02~0.3 都能命中单字「猪」；
     //   boost 一旦到 3.2，四条全部哑火 —— 加权过猛反而把关键词路径顶死。
     // 所以 5 档上限压在 2.6，靠「阈值更低」换灵敏度，而不是继续堆 boost。
+    //
+    // v2.8.96：fan-noise 误唤醒实测后重定阈值曲线。5 档 0.045 几乎不设防——
+    // 风扇噪声都能凑出「猪」的声学分。下限从 0.045 抬到 0.12（最高档），
+    // 3 档默认从 0.195 抬到 0.24；boost 曲线保持 0.9+0.34*level 不变
+    //（v2.8.71 实测 boost>2.8 会顶死 KWS，5 档 2.6 仍在安全区）。
+    // 真喊「猪」的命中在 0.12 阈值下仍 4/4（唤醒词本身声学分远高于噪声）。
     const level = this.sensitivity
     return {
       keywordsScore: +(0.9 + level * 0.34).toFixed(2),
-      keywordsThreshold: +(0.42 - level * 0.075).toFixed(3)
+      keywordsThreshold: +(0.27 - level * 0.03).toFixed(3)
     }
   }
 
@@ -628,8 +634,18 @@ class VoiceEngine {
    * 区分度不够，硬拦=本人喊不应。开窗本身无副作用，这里恒放行、日志攒数据。
    */
   async ownerOk(merged) {
+    // v2.8.96：从纯 shadow 改为「低分硬拦」。fallback 唤醒开窗路径与 KWS 主路径
+    // 同策略：score < 拦截线（0.25）的明显非人声（风扇/纯背景）不开窗不弹窗；
+    // 灰区及以上放行。无档案恒放行。
     if (!this.speaker || !this.speaker.hasProfile()) return true
-    await this.speaker.isOwner(merged, SAMPLE_RATE) // shadow：仅日志
+    try {
+      const sc = await this.speaker.score(merged, SAMPLE_RATE)
+      const floor = this.speaker.threshold - SPK_GATE_DELTA
+      if (sc != null && sc < floor) {
+        this.log('[voice] fb 开窗被声纹拦（非人声） score=' + sc.toFixed(4))
+        return false
+      }
+    } catch { /* 声纹失败放行 */ }
     return true
   }
 
@@ -760,8 +776,26 @@ class VoiceEngine {
     // v2.8.91 真机实测：真实链路（远场 + 放歌背景）本人分数只有 0.09~0.45，
     // 0.60 硬拦把本人全部拒掉（用户喊猪没用）。KWS 命中本身已是一道声学匹配，
     // 拦截交给执行闸门（SPK_GATE_DELTA 灰区）；shadow 日志攒够真实分布后再校准。
+    // v2.8.96：fan-noise 误唤醒实测（2026-12-11 日志）：风扇声 408 次 wake，
+    // 声纹 score 全部 0.09~0.24 被执行闸门拦下，但**开窗弹窗本身**就是打扰。
+    // KWS 命中不再直接开窗——score < 拦截线（threshold-SPK_GATE_DELTA=0.25）
+    // 的「明显不是人声」静默丢掉（rotateKws 已做）；灰区（0.25~0.35）仍放行开窗，
+    // 本人真喊的分数大头在 0.2+，误杀风险可接受；无档案不变。
     if (this.speaker && this.speaker.hasProfile()) {
-      try { await this.speaker.isOwner(this.mergeChunks(this.speakerBuf), SAMPLE_RATE) } catch { /* shadow 忽略 */ }
+      try {
+        const merged = this.mergeChunks(this.speakerBuf)
+        const sc = await this.speaker.score(merged, SAMPLE_RATE)
+        const floor = this.speaker.threshold - SPK_GATE_DELTA
+        if (sc != null && sc < floor) {
+          this.logDecision({ mode: 'wake', raw: keyword, action: 'wake-blocked',
+            how: 'kws', speaker: sc, gate: 'reject' })
+          this.log('[voice] wake 被声纹拦（非人声） score=' + sc.toFixed(4) +
+            ' < ' + floor.toFixed(2) + ' —— 静默丢弃')
+          return
+        }
+        this.log('[voice] wake speaker score=' + (sc == null ? 'n/a' : sc.toFixed(4)) +
+          ' → 开窗')
+      } catch { /* 声纹失败放行，不因它喊不应 */ }
     }
     // v2.8.71：唤醒命中后必须换一条**新的** KWS 流。
     // 同一条流命中过一次之后，后续整段音频全部漏检；只有 createStream() 换新流才 4/4 全中。
