@@ -9,8 +9,11 @@
  *   偷跑识别：静默到 250ms 就先识别一次，命中即执行（省掉后 200ms）
  *   KWS 分块：4 条错位流，块 2048（@48k ≈ 43ms）
  *
- * 本测试按真实时间喂「猪切割」，量「最后一个语音采样 → next 动作」的墙钟差：
+ * 本测试按真实时间喂「小猪 / 猪猪 + 停顿 + 下一首」，量「最后一个语音采样 → next 动作」的墙钟差：
  *   KWS 路径与兜底路径都要 ≤ 400ms（改前实测 680ms）。
+ *
+ * v2.8.97：唤醒词改成两音节后，旧的单字「猪切割」连读样本不再唤醒，
+ * 正例换成两段式 fixture voice-zhuzhu-next.wav（合成唤醒词 + 真机指令片段）。
  *
  * 不启窗口、不出声。用法：node test/voice-latency.mjs
  */
@@ -43,8 +46,8 @@ function readWav(p) {
   for (let i = 0; i < n; i++) out[i] = data.readInt16LE(i * 2) / 32768
   return out
 }
-const wav = readWav(path.join(ROOT, 'test/fixtures/voice-zhu-cut.wav'))
-const clip = wav.subarray(Math.floor(7.9 * 16000), Math.floor(9.0 * 16000))
+const wav = readWav(path.join(ROOT, 'test/fixtures/voice-xiaozhu-next.wav'))
+const clip = wav.subarray(0, Math.floor(1.30 * 16000))
 const sil = (s) => new Float32Array(Math.floor(16000 * s))
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 function cat(...a) { let n = 0; for (const x of a) n += x.length; const o = new Float32Array(n); let at = 0; for (const x of a) { o.set(x, at); at += x.length } return o }

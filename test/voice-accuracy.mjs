@@ -64,7 +64,7 @@ ok('挂件按状态切换 duck', /setDucking\(s\.state === 'listening' && s\.duc
 ok('指令窗开浏览器降噪', /applyConstraints\(\{\s*noiseSuppression:\s*on\s*\}\)/.test(widget))
 ok('识别结束立刻恢复', /onVoiceRecognized\(function \(p\) \{[\s\S]{0,120}?setDucking\(false\)/.test(widget))
 ok('主进程把 findSong 交给引擎', /findSong:\s*\(q\) =>[\s\S]{0,120}?library\.findSong/.test(main))
-ok('引擎使用严格解析', /parseVoiceCommand\(text, \{ strict: true \}\)/.test(ve))
+ok('引擎使用严格解析', /parseVoiceCommand\(text, \{ strict: true(, afterWake: !!opts\.afterWake)? \}\)/.test(ve))
 ok('引擎用曲库核对点歌', /this\.findSong\(query\)/.test(ve))
 
 console.log('全部通过（' + passed + ' 项）')

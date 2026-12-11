@@ -9,6 +9,10 @@
  *   ① onWake 主 KWS 路径：score < 拦截线静默丢弃（不开窗不弹窗）；
  *   ② ownerOk fallback 开窗路径：同样低分硬拦；
  *   ③ scoreConfig 阈值曲线抬底：5 档 0.045 → 0.12。
+ * v2.8.97 追加：唤醒词表改成六条双字以上（去掉单字「猪」）后，单条路径的搜索预算变少，
+ * boost 曲线整体重扫——固定 1.58（实测 18/18；1.24/1.92 会漏「猪猪」慢速），
+ * 灵敏度全部交给阈值。故本文件的 boost 断言由「随档位线性」改为「固定 1.58」。
+ *
  * 本测试不启窗口、不碰麦克风、不出声。用法：node test/voice-fan-noise.mjs
  */
 import fs from 'node:fs'
@@ -36,8 +40,9 @@ const ok = (name, cond, extra = '') => {
     const c = e.scoreConfig()
     ok('阈值曲线 ' + lv + ' 档 = ' + want, Math.abs(c.keywordsThreshold - want) < 1e-9,
       'got ' + c.keywordsThreshold)
-    ok('boost 曲线 ' + lv + ' 档 = ' + (0.9 + lv * 0.34).toFixed(2),
-      Math.abs(c.keywordsScore - (0.9 + lv * 0.34)) < 1e-9)
+    // v2.8.97：六词表下 boost 固定 1.58（见 scoreConfig 注释的实测数据），不再随档位变。
+    ok('boost 固定 1.58（' + lv + ' 档）', Math.abs(c.keywordsScore - 1.58) < 1e-9,
+      'got ' + c.keywordsScore)
   }
   // 最高档不再是不设防的 0.045
   e.sensitivity = 5

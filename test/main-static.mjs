@@ -1071,7 +1071,10 @@ function main() {
       }) &&
       /@小猪小猪小猪/.test(tryRead65('src/assets/voice/kws/keywords.txt')) &&
       /@小猪小猪/.test(tryRead65('src/assets/voice/kws/keywords.txt')) &&
-      /@猪/.test(tryRead65('src/assets/voice/kws/keywords.txt')))
+      // v2.8.97：唤醒词去单字——文件里必须有「@小猪」「@猪猪」，且没有单字行「@猪」
+      /@小猪/.test(tryRead65('src/assets/voice/kws/keywords.txt')) &&
+      /@猪猪/.test(tryRead65('src/assets/voice/kws/keywords.txt')) &&
+      !/@猪\s*$/m.test(tryRead65('src/assets/voice/kws/keywords.txt')))
   }
 
   {
@@ -1108,13 +1111,14 @@ function main() {
       /this\.rotateKws\(\)[\s\S]{0,120}?this\.status\('ready'\)/.test(engine71) &&
       !/KWS_ROTATE_SAMPLES/.test(engine71) &&
       /WAKE_LOCKOUT_MS = 250/.test(engine71))
-    ok('v2.8.73/2.8.74：整句识别兜底接在 KWS 漏检之后（喊了猪没反应时靠 ASR 捞回来）',
-      /const { parseVoiceCommand, hasWakeWord, hasWakeLoose, normalize } = require\('\.\/voice-intent'\)/.test(engine71) &&
+    ok('v2.8.73/2.8.74/2.8.99：整句识别兜底接在 KWS 漏检之后（喊了猪没反应时靠 ASR 捞回来）',
+      /const \{ parseVoiceCommand, hasWakeWord, hasWakeIn, hasWakeLoose, wakeWordOf, normalize \} = require\('\.\/voice-intent'\)/.test(engine71) &&
       /if \(!woke && this\.mode === 'idle'\) this\.trackFallback\(samples, sampleRate, idleRms\)/.test(engine71) &&
       /async tryFallbackWake\(chunks, speechMs = 0/.test(engine71) &&
       /const loose = speechMs > 0 && speechMs <= 1000 && hasWakeLoose\(text\)/.test(engine71) &&
       /const hitStrict = hasWakeWord\(text\)/.test(engine71) &&
-      /if \(!hitStrict && !loose\) \{/.test(engine71) &&
+      /const hitAny = hitStrict \|\| hasWakeIn\(text\)/.test(engine71) &&
+      /if \(!hitAny && !loose\) \{/.test(engine71) &&
       /decodeSamples\(merged\)/.test(engine71))
     ok('v2.8.74：兜底阈值放宽 + 长句截断 + 固定间隔 + 麦克风电平体检（给日志留证据）',
       /Math\.max\(0\.006, this\.vad\.noiseFloor \* 1\.25\)/.test(engine71) &&
@@ -1243,12 +1247,16 @@ function main() {
     const wakeRun = spawnSync(process.execPath, ['test/voice-wake-repeat.mjs'], { cwd: ROOT, encoding: 'utf8' })
     ok('唤醒可重复性运行时单测 voice-wake-repeat（7 项：连喂三遍 + 收工紧接再喊都要唤醒）',
       wakeRun.status === 0, (wakeRun.stdout || '').trim().split('\n').slice(-1)[0])
-    ok('v2.8.71：唤醒灵敏度上限压在 boost 2.6（实测 3.2 会四条全哑）',
-      /keywordsScore: \+\(0\.9 \+ level \* 0\.34\)/.test(engine71) &&
-      // v2.8.96：阈值曲线抬底（5 档 0.045→0.12，风扇噪声不再随便过）
+    ok('v2.8.71/2.8.97：唤醒词表去掉单字「猪」，boost 定档 1.58（实测最优）',
+      // v2.8.97：六条双字唤醒词平摊搜索预算，boost 曲线重扫后固定 1.58，
+      // 档位灵敏度全部交给阈值（0.27 - level*0.03，5 档 0.12）。
+      /keywordsScore: 1\.58/.test(engine71) &&
       /keywordsThreshold: \+\(0\.27 - level \* 0\.03\)/.test(engine71) &&
-      /zh ū @猪/.test(kw71) &&
-      /@小猪小猪小猪/.test(kw71) && /@小猪/.test(kw71) && !/:\d/.test(kw71))
+      /maxActivePaths: 8/.test(engine71) &&
+      // 单字「猪」必须彻底不在词表里（用户口径：至少 小猪 / 猪猪 才呼出）
+      !/zh ū @猪\n/.test(kw71) && !/@猪$/.test(kw71.trim()) &&
+      /x iǎo zh ū x iǎo zh ū x iǎo zh ū @小猪小猪小猪/.test(kw71) &&
+      /x iǎo zh ū @小猪/.test(kw71) && /zh ū zh ū @猪猪/.test(kw71) && !/:\d/.test(kw71))
     ok('v2.8.71/2.8.75：麦克风关降噪与浏览器增益，软件增益由主进程做',
       /noiseSuppression: false/.test(widget71) &&
       /autoGainControl: false/.test(widget71) &&

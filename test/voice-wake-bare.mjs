@@ -1,16 +1,16 @@
 #!/usr/bin/env node
 'use strict'
 /**
- * 单字「猪」唤醒回归 · v2.8.77
+ * 单字「猪」不再唤醒 · v2.8.97
  *
- * 用户反馈：「单喊一个猪或者猪猪猪还是不灵敏」。
- * 实测（同一段录音只改前置静音长度）单条 KWS 流只有 6/10 能中 —— 单字唤醒吃的是分帧对齐的运气。
- * 修法两条：
- *   ① 第二条 KWS 流的时间轴后移 300 样本（`KWS_STAGGER_SAMPLES`），两条各抽一次签；
- *   ② 兜底最短语音降到 180ms，一声「猪」也能进整句识别。
- * 合计实测 10/10（其中 3 例是兜底捞回来的）。
+ * 用户口径（v2.8.97）：「本地版语音呼出召唤词把单字猪去掉，至少出现小猪或者猪猪这种召唤词再呼出」。
+ * 旧版（v2.8.77）为了灵敏度把单字「猪」也当唤醒词写进 KWS 词表，并用兜底放行单音节——
+ * 本次全部作废：
+ *   ① KWS 词表只留两音节形态（小猪 / 猪猪 / 小猪猪 / 猪猪猪 / 小猪小猪 / 小猪小猪小猪）；
+ *   ② 兜底整句识别的判定层（hasWakeWord / hasWakeLoose）也只认两音节，单音节静默丢弃；
+ *   ③ 真机录音里那个单独的「猪」（8.05~8.62s）在 5 种前置静音下**一次都不许唤醒**，
+ *      而「小猪」「猪猪」必须一次不少。
  *
- * 本测试按近实时节奏喂 5 种前置静音，要求至少 4/5 唤醒。
  * 不启窗口、不碰麦克风、不出声。用法：node test/voice-wake-bare.mjs
  */
 import fs from 'node:fs'
@@ -43,7 +43,7 @@ function readWav(p) {
   return out
 }
 const wav = readWav(path.join(ROOT, 'test/fixtures/voice-zhu-cut.wav'))
-// 8.05~8.62 就是那个单独的「猪」
+// 8.05~8.62 就是真机录音里那个单独的「猪」——v2.8.97 起它不该唤醒
 const zhu = wav.subarray(Math.floor(8.05 * 16000), Math.floor(8.62 * 16000))
 const sil = (sec) => new Float32Array(Math.floor(16000 * sec))
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -56,40 +56,68 @@ function cat(...arrs) {
   return o
 }
 
-const leads = [0.2, 0.5, 1.0, 1.5, 2.0]
-let hits = 0
-const trace = []
-for (const lead of leads) {
-  const audio = cat(sil(lead), zhu, sil(1.5))
-  let hit = false, src = ''
+/** 近实时喂完一段音频，返回是否唤醒以及唤醒词 */
+async function feedCase(audio) {
+  let hit = false, kw = ''
   const engine = new VoiceEngine({
     app: { isPackaged: false, getAppPath: () => ROOT },
-    emit: (ch, p) => { if (ch === 'voice:wake') { hit = true; src = p.source || 'kws' } },
+    emit: (ch, p) => { if (ch === 'voice:wake') { hit = true; kw = (p && p.keyword) || '' } },
     getSettings: () => ({}),
     log: () => {}
   })
   engine.enabled = true
-  await engine.ensureReady()
+  if (!(await engine.ensureReady())) { console.error('模型加载失败: ' + engine.error); process.exit(1) }
   for (let i = 0; i < audio.length; i += 1024) {
     engine.feed(audio.subarray(i, Math.min(i + 1024, audio.length)), 16000)
     await sleep(35)
   }
   await sleep(700)
-  if (hit) hits++
-  trace.push(lead + 's:' + (hit ? '✓' + src : '✗'))
-  console.log('  前置静音 ' + lead + 's → ' + (hit ? '唤醒(' + src + ')' : '漏'))
+  engine.stop()
+  return { hit, kw }
 }
 
-ok('单喊一个「猪」，5 种前置静音下至少 4/5 唤醒', hits >= 4, trace.join(' '))
-ok('多流错位已接线（KWS_STAGGERS + kwsStreams）', (() => {
-  const src = fs.readFileSync(path.join(ROOT, 'src/main/voice-engine.js'), 'utf8')
-  return /KWS_STAGGERS\s*=\s*\[/.test(src) && /this\.kwsStreams = streams/.test(src)
-})())
-ok('兜底最短语音 ≤200ms（一声「猪」也能进整句识别）', (() => {
-  const src = fs.readFileSync(path.join(ROOT, 'src/main/voice-engine.js'), 'utf8')
-  const m = src.match(/const FB_MIN_SPEECH_MS = (\d+)/)
-  return !!m && Number(m[1]) <= 200
-})())
+// ① 单字「猪」：5 种前置静音下一次都不许唤醒（旧版要求 4/5 唤醒，v2.8.97 反过来）
+const leads = [0.2, 0.5, 1.0, 1.5, 2.0]
+let bad = 0
+const trace = []
+for (const lead of leads) {
+  const { hit, kw } = await feedCase(cat(sil(lead), zhu, sil(1.5)))
+  if (hit) bad++
+  trace.push(lead + 's:' + (hit ? '✗唤醒(' + kw + ')' : '✓不唤醒'))
+  console.log('  单字「猪」前置静音 ' + lead + 's → ' + (hit ? '唤醒(' + kw + ')' : '不唤醒'))
+}
+ok('单喊一个「猪」，5 种前置静音下都不唤醒（旧版 4/5 唤醒，会红）', bad === 0, trace.join(' '))
 
-console.log(fail ? `\n${pass} 通过 / ${fail} 失败` : `\n全部通过（${pass} 项）  ${hits}/${leads.length} 唤醒`)
+// ② 「猪猪」必须唤醒
+{
+  const zz = readWav(path.join(ROOT, 'test/fixtures/voice-zhuzhu-cut.wav'))
+  const { hit, kw } = await feedCase(cat(sil(0.5), zz, sil(1.2)))
+  ok('喊「猪猪」必须唤醒', hit, hit ? 'wake=' + kw : '漏')
+}
+// ③ 「小猪」必须唤醒
+{
+  const xz = readWav(path.join(ROOT, 'test/fixtures/voice-xiaozhu.wav'))
+  const { hit, kw } = await feedCase(cat(sil(0.5), xz, sil(1.2)))
+  ok('喊「小猪」必须唤醒', hit, hit ? 'wake=' + kw : '漏')
+}
+
+// ④ 静态契约：KWS 词表里不许出现单音节「猪」，必须有 小猪 / 猪猪
+{
+  const kws = fs.readFileSync(path.join(ROOT, 'src/assets/voice/kws/keywords.txt'), 'utf8')
+  const lines = kws.split(/\r?\n/).filter((l) => l.trim())
+  ok('KWS 词表无单音节条目（旧版有「zh ū @猪」，会红）',
+    !lines.some((l) => /^zh ū\s*@/i.test(l.trim())), lines.join(' | '))
+  ok('KWS 词表含「小猪」「猪猪」两音节条目',
+    lines.some((l) => /@小猪$/.test(l)) && lines.some((l) => /@猪猪$/.test(l)), lines.length + ' 条')
+}
+// ⑤ 静态契约：兜底判定层不再有单音节放行分支
+{
+  const src = fs.readFileSync(path.join(ROOT, 'src/main/voice-engine.js'), 'utf8')
+  ok('兜底不再有 bare 单字唤醒分支（旧版 `text.length === 1` 放行，会红）',
+    !/text\.length\s*===\s*1/.test(src))
+  ok('reportWake 带出真实唤醒词（不再是恒发「猪」）',
+    /wakeWordOf\(text\)/.test(src) && !/keyword:\s*'猪',\s*source:\s*'asr'/.test(src))
+}
+
+console.log(fail ? `\n${pass} 通过 / ${fail} 失败` : `\n全部通过（${pass} 项）`)
 process.exit(fail ? 1 : 0)

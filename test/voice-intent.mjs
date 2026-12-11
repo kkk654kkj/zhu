@@ -85,41 +85,76 @@ assert.equal(parseVoiceCommand('猪，音量调到三十').value, 0.3)
 // v2.8.73：唤醒判断（整句识别兜底靠它）与单字唤醒只算「唤醒」不算指令
 assert.equal(parseVoiceCommand('猪').action, 'empty')
 assert.equal(parseVoiceCommand('小朱小朱').action, 'empty')
-assert.equal(hasWakeWord('猪'), true)
-assert.equal(hasWakeWord('朱，下一首'), true)
-assert.equal(hasWakeWord('今天天气不错'), false)
+// v2.8.97：唤醒必须至少两个音节——单字「猪」不再算唤醒（用户口径：至少 小猪 / 猪猪 才呼出）
+assert.equal(hasWakeWord('猪'), false)
+assert.equal(hasWakeWord('小猪'), true)
+assert.equal(hasWakeWord('猪猪'), true)
 assert.equal(levenshtein('下一首', '上一首'), 1)
 assert.equal(parseVoiceCommand('猪，播放周杰伦的晴天').query, '周杰伦晴天')
 
-// v2.8.91：误唤醒修复——句首唤醒判定（剥礼貌前缀后 startsWith），不再「前 4 字含猪系字」
-const { hasWakeLoose, stripPolite } = require('../src/main/voice-intent.js')
-// 正例：真喊它（含礼貌前缀 / 同音写法）
-assert.equal(hasWakeWord('猪，下一首'), true)
-assert.equal(hasWakeWord('嗯，小猪小猪，下一首'), true)
-assert.equal(hasWakeWord('那个小猪切歌'), true)
-assert.equal(hasWakeWord('朱下一首'), true)
-assert.equal(hasWakeWord('竹，暂停'), true)
-assert.equal(hasWakeWord('猪会计'), true)      // findings-15 #13：真喊它只是指令没听清
-// 负例：家族字不在句首的正常话——旧版会误唤醒（前 4 字含 猪/朱/珠/诸/竹）
-assert.equal(hasWakeWord('主持人宣布结果'), false)
-assert.equal(hasWakeWord('今天天气不错'), false)
-assert.equal(hasWakeWord('逐步推进'), false)   // 「逐」不在唤醒词表
-assert.equal(hasWakeWord('他叫朱丽叶'), false)
-assert.equal(hasWakeWord('祝你好运'), false)
-// 句首单字唤醒词（「竹，暂停」要能喊应）对「竹林深处」仍命中——
-// 判定层挡不住这种固有歧义，由引擎层「意图无效+多字 → 静默丢弃」兜住（见 voice-fallback 回归）
-assert.equal(hasWakeWord('竹林深处'), true)
-assert.equal(hasWakeWord('朱丽叶'), true)
-// loose：本人实测「猪静音」→「主静音」必须救回；正常 3~4 字词不再整句误判
-assert.equal(hasWakeLoose('主静音'), true)     // 句首家族字
-assert.equal(hasWakeLoose('祝好'), true)       // 1~2 字整句放宽
-assert.equal(hasWakeLoose('猪'), true)
-// 「逐步推进」「祝你好运」「竹林深处」句首就是家族字——判定层挡不住这种固有歧义，
-// 由引擎层兜：loose 命中但解析不出有效指令时不再开窗（见 voice-fallback 回归）
-assert.equal(hasWakeLoose('逐步推进'), true)
-assert.equal(hasWakeLoose('祝你好运'), true)
-assert.equal(hasWakeLoose('竹林深处'), true)
-assert.equal(hasWakeLoose('他叫朱丽叶'), false)  // 家族字不在句首
+// v2.8.91：误唤醒修复——句首唤醒判定（剥礼貌前缀后匹配）
+// v2.8.97：唤醒词收紧到「至少两个音节」，单音节「猪/朱/珠/诸/竹」不再单独算唤醒
+const { hasWakeLoose, stripPolite, wakeWordOf } = require('../src/main/voice-intent.js')
+// v2.8.97：拼音层唤醒——口径是「发音」，不是写法。
+// 「小猪 / 猪猪」两个音节即算，不管 ASR 写成哪些同音字（pinyin-pro 实测 136 个字读 zhu）。
+const PINYIN_WAKE = [
+  '小猪', '小朱', '小珠', '小诸', '小竹', '小主', '小住', '小祝', '小煮', '小株', '小蛛', '小注', '小柱',
+  '猪猪', '朱朱', '珠珠', '竹竹', '主主', '祝祝', '朱珠', '猪朱', '小猪小猪', '小猪猪', '猪猪猪', '小朱小朱',
+  '晓猪', '筱竹', '小猪，下一首', '猪猪切歌', '嗯，小猪小猪，下一首', '那个小猪切歌', '小猪会计'
+]
+for (const t of PINYIN_WAKE) {
+  assert.equal(hasWakeWord(t), true, '拼音唤醒应命中: ' + t)
+}
+// 单音节 zhu 一律不算唤醒（用户口径：至少「小猪」「猪猪」这种才呼出）
+const SINGLE_SYL = ['猪', '朱', '珠', '诸', '竹', '主', '住', '逐', '祝', '煮', '注', '蛀', '柱', '驻', '烛',
+  '猪，下一首', '朱下一首', '竹，暂停', '主静音', '猪静音', '祝好']
+for (const t of SINGLE_SYL) {
+  assert.equal(hasWakeWord(t), false, '单音节不应唤醒: ' + t)
+}
+// 单字起头的正常话（v2.8.97 判定层直接挡掉，不依赖引擎层丢弃兜底）
+const NOT_WAKE = ['竹林深处', '朱丽叶', '主持人宣布结果', '今天天气不错', '逐步推进', '祝你好运',
+  '珠江', '珠海', '猪肉', '柱子', '铸造', '嘱咐', '瞩目', '著作', '注射', '蛀牙', '烛光', '浑浊']
+for (const t of NOT_WAKE) {
+  assert.equal(hasWakeWord(t), false, '正常话不应唤醒: ' + t)
+}
+// 唤醒词文本提取（事件/日志用，取真实命中的两个字）
+assert.equal(wakeWordOf('小猪，下一首'), '小猪')
+assert.equal(wakeWordOf('猪猪切歌'), '猪猪')
+assert.equal(wakeWordOf('晓猪下一首'), '晓猪')
+assert.equal(wakeWordOf('猪，下一首'), '')
+// loose（v2.8.97 收窄）：也要求「两音节唤醒形态」，只额外允许前面多一个杂音字。
+// 单音节 zhu（含真机把「猪静音」写成「主静音」）不再开窗——用户口径是必须有小猪/猪猪。
+assert.equal(hasWakeLoose('猪猪'), true)
+assert.equal(hasWakeLoose('小猪'), true)
+assert.equal(hasWakeLoose('晓猪'), true)        // 写法不限（拼音层）
+assert.equal(hasWakeLoose('那小猪'), true)       // 允许前导 1 个杂音字
+assert.equal(hasWakeLoose('主静音'), false)      // 单音节：不再开窗
+assert.equal(hasWakeLoose('猪'), false)
+assert.equal(hasWakeLoose('祝好'), false)
+assert.equal(hasWakeLoose('逐步推进'), false)
+assert.equal(hasWakeLoose('祝你好运'), false)
+assert.equal(hasWakeLoose('竹林深处'), false)
+assert.equal(hasWakeLoose('他叫朱丽叶'), false)
+assert.equal(hasWakeLoose('今天天气不错'), false)
+// v2.8.99：兜底路径的「整句任意位置」唤醒判定（KWS 哑火时口语前缀会把唤醒词推到句中）。
+// 实测失败样本：我猪猪早猪下一首 / 吃完了猪猪切哥 —— 句首判定 miss，用户喊了没反应。
+const { hasWakeIn, wakeIndexIn, stripWakeResidue } = require('../src/main/voice-intent.js')
+assert.equal(hasWakeIn('我猪猪早猪下一首'), true)
+assert.equal(hasWakeIn('吃完了猪猪切哥'), true)
+assert.equal(hasWakeIn('小猪下一首'), true)
+assert.equal(hasWakeIn('猪猪切歌'), true)
+assert.equal(wakeIndexIn('我猪猪早猪下一首'), 1)
+assert.equal(wakeIndexIn('猪猪切歌'), 0)
+assert.equal(wakeIndexIn('猪'), -1)
+// 单音节仍然不认（哪怕带前缀）
+assert.equal(hasWakeIn('猪'), false)
+assert.equal(hasWakeIn('那我猪呢'), false)
+assert.equal(hasWakeIn('主静音'), false)
+assert.equal(hasWakeIn('竹林深处'), false)
+assert.equal(hasWakeIn('今天天气不错'), false)
+assert.equal(hasWakeIn('祝你好运'), false)
+// 残渣剥离：整句里带口语前缀时也能取出指令体
+assert.equal(stripWakeResidue('我猪猪早猪下一首'), '下一首')
 // 礼貌前缀剥离（新导出）
 assert.equal(stripPolite('嗯猪下一首'), '猪下一首')
 assert.equal(stripPolite('那个那个猪'), '猪')

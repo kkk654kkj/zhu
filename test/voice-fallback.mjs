@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 'use strict'
 /**
- * 整句识别兜底单测 · v2.8.73
+ * 整句识别兜底单测 · v2.8.73 / v2.8.97 口径收紧
  *
- * 单字「猪」在 3.3M KWS 模型上本来就难命中（60~120ms 音频，跟 竹/主/住/逐 高度混淆）。
- * 兜底思路：空闲时用 VAD 切句 → Paraformer 整句识别 → 句子里喊了它（猪/朱/珠/诸）才算数。
+ * 兜底思路：空闲时用 VAD 切句 → Paraformer 整句识别 → 句子里喊了它才算数。
+ * v2.8.97 用户口径：**告唤必须至少两个音节**（小猪 / 猪猪），单说一个「猪」不再呼出。
  *
- * 本测试把 KWS 打哑（getResult 恒空），模拟「喊了猪 KWS 没反应」，验证：
- *   ① 整句识别能把「猪切割」捞回来 → 唤醒 + next；
+ * 本测试把 KWS 打哑（getResult 恒空），模拟「喊了 KWS 没反应」，验证：
+ *   ① 整句识别能把「猪猪切割」捞回来 → 唤醒 + next；
  *   ② 没喊它的句子一律静默丢弃（不唤醒、不执行）；
- *   ③ 只喊一声「猪」时开窗等指令，不执行任何动作。
+ *   ③ 只喊一声「猪」不再开窗（v2.8.97 收紧，旧版这里要求开窗）。
  *
  * 不启窗口、不碰麦克风、不出声。用法：node test/voice-fallback.mjs
  */
@@ -43,7 +43,9 @@ function readWav(p) {
   return out
 }
 
-const wav = readWav(path.join(ROOT, 'test/fixtures/voice-zhu-cut.wav'))
+const zhuCutWav = readWav(path.join(ROOT, 'test/fixtures/voice-zhu-cut.wav'))
+const wav = readWav(path.join(ROOT, 'test/fixtures/voice-zhuzhu-cut.wav'))
+const xiaozhuWav = readWav(path.join(ROOT, 'test/fixtures/voice-xiaozhu.wav'))
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 const engine = new VoiceEngine({
@@ -76,7 +78,7 @@ async function feedFrom(startSec, arr) {
   await sleep(900)   // 等兜底的 VAD 收句 + ASR 跑完
 }
 
-// ① KWS 哑了，兜底要把「猪切割」捞回来
+// ① KWS 哑了，兜底要把「猪猪切割」捞回来
 await sleep(1500)
 events = []
 await feedFrom(0, wav)
@@ -84,7 +86,7 @@ const w1 = events.filter((e) => e.ev === 'wake')
 const r1 = events.filter((e) => e.ev === 'rec')
 ok('KWS 哑火时，整句识别兜底能唤醒（来源 asr）', w1.length === 1 && w1[0].src === 'asr',
   JSON.stringify(w1))
-ok('兜底识别出「猪切割」并执行下一首', r1.length === 1 && r1[0].action === 'next',
+ok('兜底识别出「猪猪切割」并执行下一首', r1.length === 1 && r1[0].action === 'next',
   r1.length ? JSON.stringify(r1[0].text) + '→' + r1[0].action : '（无识别）')
 
 // ② 没喊它的人声不能触发（拿一段不含「猪」的纯噪声模拟）
@@ -101,11 +103,11 @@ ok('没喊它的声音不触发唤醒、也不执行动作',
   events.filter((e) => e.ev === 'wake').length === 0 && events.filter((e) => e.ev === 'rec').length === 0,
   JSON.stringify(events))
 
-// ③ 只喊一声「猪」：开窗等指令（不执行）
+// ③ 只喊一声「猪」：v2.8.97 起不再开窗（用户口径：至少 小猪 / 猪猪 才呼出）
 // 上一段噪声会让兜底降温（间隔翻倍），这里等够再喂
 await sleep(3000)
 events = []
-const onlyWake = wav.subarray(Math.floor(8.1 * 16000), Math.floor(8.75 * 16000))
+const onlyWake = zhuCutWav.subarray(Math.floor(8.1 * 16000), Math.floor(8.75 * 16000))
 // 真实麦克风是连续的：说完后面还要有静音，VAD 才会收句
 const pad = new Float32Array(16000) // 1 秒静音
 const clipWithTail = new Float32Array(onlyWake.length + pad.length)
@@ -113,10 +115,24 @@ clipWithTail.set(onlyWake, 0)
 clipWithTail.set(pad, onlyWake.length)
 await feedFrom(0, clipWithTail)
 const w3 = events.filter((e) => e.ev === 'wake')
-ok('只喊一声「猪」也能唤醒（KWS 哑火时靠兜底）', w3.length === 1, JSON.stringify(w3))
-ok('只喊唤醒词不执行任何动作', events.filter((e) => e.ev === 'rec').length === 0,
+ok('单喊一声「猪」不再唤醒（v2.8.97 收紧到两音节）', w3.length === 0, JSON.stringify(w3))
+ok('单喊「猪」不执行任何动作', events.filter((e) => e.ev === 'rec').length === 0,
   JSON.stringify(events))
-ok('喊完没指令 → 开指令窗等下一句', engine.mode === 'wake', 'mode=' + engine.mode)
+ok('单喊「猪」不开指令窗', engine.mode === 'idle', 'mode=' + engine.mode)
+
+// ③b 喊「小猪」：两音节，必须开窗等下一句
+await sleep(3000)
+events = []
+const xiaoClip = new Float32Array(xiaozhuWav.length + pad.length)
+xiaoClip.set(xiaozhuWav, 0)
+xiaoClip.set(pad, xiaozhuWav.length)
+await feedFrom(0, xiaoClip)
+const w3b = events.filter((e) => e.ev === 'wake')
+ok('喊「小猪」两音节 → 兜底唤醒', w3b.length === 1, JSON.stringify(w3b))
+ok('「小猪」只喊唤醒词不执行动作', events.filter((e) => e.ev === 'rec').length === 0,
+  JSON.stringify(events))
+ok('「小猪」喊完没指令 → 开指令窗等下一句', engine.mode === 'wake', 'mode=' + engine.mode)
+engine.cancelCommand()
 
 // ④ v2.8.91：兜底解析-闸门链直接驱动（绕过 VAD/墙钟时序，逐 case 验证）
 const seg = [noise.subarray(0, 16000)]   // ≥0.25s，够声纹/闸门用
@@ -144,8 +160,10 @@ async function fbCase(text, speechMs = 900) {
   ok('非本人：歌词「朱丽叶」不执行（最多开窗）', e.filter((x) => x.ev === 'rec').length === 0, JSON.stringify(e))
 }
 {
+  // v2.8.97：「主静音」= 单说一个「猪」→ 静音。单音节不再算唤醒，判定层直接丢弃，
+  // 连执行闸门都不用走（旧版靠闸门拦，现在根本不进入执行链）。
   const e = await fbCase('主静音')
-  ok('非本人：「主静音」被执行闸门拦下（score 0.1<0.25）', e.filter((x) => x.ev === 'rec').length === 0, JSON.stringify(e))
+  ok('非本人：「主静音」单音节不再唤醒、不执行', e.length === 0, JSON.stringify(e))
 }
 {
   const e = await fbCase('逐步推进')
@@ -173,16 +191,33 @@ engine.speaker = realSpeaker
   ok('无档案：小模型误分类「逐步推进」不执行（降级 unknown）', e.length === 0, JSON.stringify(e))
 }
 {
+  // v2.8.97：单音节「主静音」不再唤醒（旧版靠 loose 放行 + 闸门放行 mute，现在判定层就挡掉）
   const e = await fbCase('主静音')
-  const r = e.filter((x) => x.ev === 'rec')
-  ok('无档案：「主静音」同音救回并执行静音', r.length === 1 && r[0].action === 'mute', JSON.stringify(e))
+  ok('无档案：「主静音」单音节不唤醒、不执行', e.length === 0, JSON.stringify(e))
 }
 {
-  const e = await fbCase('猪会计')
+  // v2.8.97：以前用来测「开窗等下一句」的是「猪会计」（单音节）——现在不唤醒了，
+  // 换两音节正例「小猪会计」：唤醒词够了但没听出指令 → 开窗。
+  const e = await fbCase('小猪会计')
   const w = e.filter((x) => x.ev === 'wake')
   const r = e.filter((x) => x.ev === 'rec')
-  ok('「猪会计」开指令窗等下一句（不误执行）', w.length === 1 && r.length === 0 && engine.mode === 'wake', JSON.stringify(e))
+  ok('「小猪会计」开指令窗等下一句（不误执行）', w.length === 1 && r.length === 0 && engine.mode === 'wake', JSON.stringify(e))
   engine.cancelCommand()
+}
+{
+  // v2.8.99：KWS 哑火时送进来的是整句，口语前缀会把唤醒词推到句中
+  // （真机实测「我猪猪早猪下一首」「吃完了猪猪切哥」）。句首判定曾 miss → 用户喊了没反应。
+  // 现在兜底路径按「前 4 字内出现两音节唤醒形态」认，指令残渣由 stripWakeResidue 剥掉。
+  const e = await fbCase('我猪猪早猪下一首')
+  const w = e.filter((x) => x.ev === 'wake')
+  const r = e.filter((x) => x.ev === 'rec' && x.action === 'next')
+  ok('口语前缀整句「我猪猪早猪下一首」→ 唤醒 + 下一首', w.length === 1 && r.length === 1, JSON.stringify(e))
+  engine.cancelCommand()
+}
+{
+  // 单音节仍不认：前缀里的「猪」不能凑数
+  const e = await fbCase('那我猪呢')
+  ok('前缀单音节「那我猪呢」仍不唤醒（口径没放宽）', e.length === 0, JSON.stringify(e))
 }
 
 // ⑤ 指令窗执行闸门：窗内识别出有效指令时必须过声纹（灰区 0.5 起步）
@@ -227,7 +262,7 @@ engine.decodeSamples = async () => '猪切割'
 // segStartAt 再走一遍，指令被执行两次（例如「下一首」跳两首）。
 {
   engine.speaker = realSpeaker      // 无档案 → 闸门放行，专测去重契约
-  engine.decodeSamples = async () => '猪切割'
+  engine.decodeSamples = async () => '猪猪切割'   // v2.8.97：单字「猪切割」已不唤醒
   const segStart = 777000
   engine.mode = 'idle'
   engine.fbWokeSeg = 0

@@ -1,16 +1,21 @@
 #!/usr/bin/env node
 'use strict'
 /**
- * 唤醒可重复性运行时单测 · v2.8.71
+ * 唤醒可重复性运行时单测 · v2.8.71（口径迁移 v2.8.97）
  *
  * 用户反馈：「召唤词喊了没反应，要喊两三遍」。
- * 真机录音逐遍回放（test/fixtures/voice-zhu-cut.wav，用户本人 12.4s 录音「猪切割」）实测：
+ * 真机录音逐遍回放（用户本人 12.4s 录音「猪切割」）实测：
  *   同一条 KWS 流命中过一次之后，后续整段音频全部漏检（P1 中 → P2/P3 全哑 → P4 偶发恢复）；
  *   kws.reset(stream) 无效（复位 + 垫 1 秒静音照样漏）；
  *   每次命中后 this.kwsStream = this.kws.createStream() 才 4/4 全中。
  *
  * 本文件把「连喂 3 遍，每遍都必须唤醒 + 识别 + 出 next」钉成回归：
  * 旧实现（同流 / 只 reset）第 2 遍就断，会红。
+ *
+ * v2.8.97 口径迁移：正例从 voice-zhu-cut.wav（单字「猪」）换成 voice-zhuzhu-next.wav
+ * （真机噪声底 + TTS「猪猪」+ 真机「下一首」）——新规则两音节才唤醒，单字样本已不唤醒。
+ * 灌音节奏也改成每块 sleep(20)（≈半速）：一口气快灌会让「偷跑识别/端点静默」按墙钟错位，
+ * 实测快灌第 1 遍会掉成 unknown。
  *
  * 只加载 KWS + Paraformer 模型，不开窗口、不碰麦克风、不出声。
  * 用法：node test/voice-wake-repeat.mjs
@@ -27,7 +32,7 @@ const { VoiceEngine } = require(path.join(ROOT, 'src/main/voice-engine.js'))
 let pass = 0, fail = 0
 const ok = (name, cond, extra = '') => {
   if (cond) { pass++; console.log('  ✓ ' + name + (extra ? '  [' + extra + ']' : '')) }
-  else { fail++; console.log('  ✗ ' + name + (extra ? '  [' + extra + ']' : '')) }
+  else { fail++; console.log('  ✗ ' + name + '  [' + extra + ']') }
 }
 
 function readWav(p) {
@@ -45,7 +50,8 @@ function readWav(p) {
   return out
 }
 
-const wav = readWav(path.join(ROOT, 'test/fixtures/voice-zhu-cut.wav'))
+const wav = readWav(path.join(ROOT, 'test/fixtures/voice-zhuzhu-next.wav'))
+const LEAD_SEC = 1.0            // fixture 前 1 秒是真机房间噪声底
 let audioSec = 0
 const events = []
 
@@ -70,39 +76,37 @@ async function feedFrom(startSec) {
   for (let i = start; i < wav.length; i += 1024) {
     audioSec = i / 16000
     engine.feed(wav.subarray(i, Math.min(i + 1024, wav.length)), 16000)
-    if (i % 10240 === 0) await sleep(2)
+    await sleep(20)
   }
-  await sleep(500)
+  await sleep(600)
 }
 
-// 场景一：整段连喂 3 遍（每遍前面约 8 秒环境声）
+// 场景一：整段连喂 3 遍（每遍前面约 1 秒环境声 + 句尾 3 秒静音）
 for (let p = 1; p <= PASSES; p++) await feedFrom(0)
 
 const wakes = events.filter((e) => e.ev === 'wake')
 const recs = events.filter((e) => e.ev === 'rec')
 ok('连喂 ' + PASSES + ' 遍，每遍都能唤醒', wakes.length === PASSES,
   wakes.map((e) => (e.kw || '?') + '@' + e.at.toFixed(2) + 's').join(',') || '（无唤醒）')
-ok('连喂 ' + PASSES + ' 遍，每遍都识别成切歌指令「切割」→ next',
+ok('连喂 ' + PASSES + ' 遍，每遍都识别成下一首 next',
   recs.length === PASSES && recs.every((e) => e.action === 'next'),
   recs.map((e) => JSON.stringify(e.text) + '→' + e.action).join(',') || '（无识别）')
 
 // 说完就能收工：识别点不该拖到「唤醒 + 整窗 6 秒」
 const gaps = wakes.map((w, i) => (recs[i] ? recs[i].at - w.at : null)).filter((x) => x != null)
-// 注意：这个数字用「音频位置」度量，快速回灌时 ASR 的墙钟耗时也会算进去，所以上限放到 4s；
-// 真实场景（音频与墙钟同步）实测约 1 秒。
 ok('说完即识别（唤醒→识别 < 4s 音频位置，不是等满 6s 整窗；含 0.4s 预卷）',
   gaps.length === PASSES && gaps.every((g) => g > 0 && g < 4),
   gaps.map((g) => g.toFixed(2) + 's').join(','))
 
-// 场景二（用户口径：一次指令完成之后再喊「猪」）：
-// 上一句刚收工、只隔 1.4 秒就再喊 —— 从录音 7s 起喂，前面是环境声，8.45s 就是「猪」
+// 场景二（用户口径：一次指令完成之后再喊召唤词）：
+// 上一句刚收工就立刻再喊 —— 跳过 fixture 的前置噪声，直接续喊两遍
 events.length = 0
-await feedFrom(0)   // 第 1 句：完整指令
-await feedFrom(7)   // 第 2 句：1.4 秒后马上「猪切割」
-await feedFrom(7)   // 第 3 句：同样紧接
+await feedFrom(0)            // 第 1 句：完整指令
+await feedFrom(LEAD_SEC)     // 第 2 句：紧接再喊
+await feedFrom(LEAD_SEC)     // 第 3 句：紧接再喊
 const w2 = events.filter((e) => e.ev === 'wake')
 const r2 = events.filter((e) => e.ev === 'rec')
-ok('指令一收工就再喊「猪」也能应（紧接三句，旧实现在第 2 句必哑）',
+ok('指令一收工就再喊「小猪/猪猪」也能应（紧接三句，旧实现在第 2 句必哑）',
   w2.length === 3 && r2.length === 3 && r2.every((e) => e.action === 'next'),
   '唤醒 ' + w2.length + ' / 识别 ' + r2.length + (r2.length ? ' → ' + r2.map((e) => e.action).join(',') : ''))
 
