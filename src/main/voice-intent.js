@@ -24,11 +24,90 @@ const DIGITS = {
   五: 5, 六: 6, 七: 7, 八: 8, 九: 9
 }
 
-/** 唤醒词（长词在前，避免「小猪」吃掉「小猪小猪」）；含 ASR 常见同音写法 */
+/**
+ * 唤醒词（长词在前，避免「小猪」吃掉「小猪小猪」）；含 ASR 常见同音写法。
+ * 只用于 stripWake 剥文本前缀，不代表唤醒判定口径。
+ * v2.8.97：唤醒判定收紧到「至少两个字」（见 WAKE_REQUIRED_RE），
+ * 本表保留单字项仅为「指令前夹了一声猪」的文本清洗，不再参与唤醒判定。
+ */
 const WAKE_WORDS = [
   '小猪小猪小猪', '小猪小猪', '猪猪猪', '小猪', '小朱', '小珠',
   '猪猪', '朱朱', '珠珠', '竹竹', '猪', '朱', '珠', '诸', '竹'
 ]
+
+/** 猪系字（窄族）：拼音层不可用时的兜底字表 */
+const ZHU_NARROW = '猪朱珠诸竹'
+/** 猪系字（宽族）：v2.8.97 起仅作拼音层不可用时的兜底 */
+const ZHU_WIDE = '猪朱珠诸竹主住逐祝煮'
+
+/**
+ * v2.8.97：唤醒判定的拼音层。
+ *
+ * 为什么不再枚举汉字：ASR 把「猪」写歪的方式是**同音字**——pinyin-pro 逐字取音实测
+ * 有 136 个汉字读 zhu（猪朱珠诸竹主住逐祝煮注蛀柱驻烛筑著株蛛铸…），手写 10 个字
+ * 永远追不上识别器的自由发挥。改判拼音后「小猪」「猪猪」这两个**发音**才是口径，
+ * 写法随便（小朱/小珠/小竹/晓猪/朱朱/珠珠…全部命中），且不需要维护字表。
+ *
+ * 口径（用户要求）：至少两个音节——「小 + zhu」或「zhu + zhu」。单音节 zhu 一律不算唤醒。
+ */
+const PINYIN = (() => {
+  try {
+    return require('pinyin-pro')
+  } catch {
+    return null
+  }
+})()
+
+/** 单字 → 无声调拼音（含缓存；整句逐字取音，比整串取音更稳，避免多音字/非汉字串错位） */
+const SYL_CACHE = new Map()
+function syllableOf(ch) {
+  if (SYL_CACHE.has(ch)) return SYL_CACHE.get(ch)
+  let syl = ''
+  if (PINYIN) {
+    try {
+      const arr = PINYIN.pinyin(ch, { toneType: 'none', type: 'array', nonZh: 'consecutive' })
+      syl = arr.length === 1 ? String(arr[0]).toLowerCase() : ''
+    } catch {
+      syl = ''
+    }
+  }
+  SYL_CACHE.set(ch, syl)
+  return syl
+}
+
+/**
+ * v2.8.97b：猪系**音节**族。判定唤醒时不能只认 `zhu` 一个字面音节——
+ * TTS 与真机实测里「猪猪」常被写成「猪洲 / 猪肘」（zhou）、「猪猪切割」这种连读还会出「猪洲切割」。
+ * 只收「声母 zh + 韵母 u/ou/uo」这一族，不扩到 zu/chu（会把「祝福」「住处」都算进来）。
+ * 关键性质：单说一声「猪」被写歪的样本（朱签 / 朱钱 / 朱琴 / 朱清 / 朱强 / 朱秋月 / 朱蹄）
+ * 第二个音节全在这族之外，所以放宽只会救回真·两音节，不会放过单音节。
+ */
+const ZHU_SYL_RE = /^zh(u|ou|uo)$/
+
+function isZhuSyl(syl) {
+  return !!syl && ZHU_SYL_RE.test(syl)
+}
+
+/** 句首第 i 个音节起是不是「小猪 / 猪猪」这种两音节唤醒形态 */
+function wakeShapeAt(s, i) {
+  if (!s || i < 0 || i + 1 >= s.length) return 0
+  const a = syllableOf(s[i])
+  const b = syllableOf(s[i + 1])
+  if (a === 'xiao' && isZhuSyl(b)) return 2
+  if (isZhuSyl(a) && isZhuSyl(b)) return 3
+  return 0
+}
+
+/**
+ * v2.8.97：唤醒必须「至少两个音节」——「小猪」或「猪猪」。
+ *   ① 拼音优先（SENG：主路径）：「xiao+zhu」「zhu+zhu」，写法不限（小朱/小竹/晓猪/朱朱…）；
+ *   ② pinyin-pro 加载失败时退回字表 WAKE_REQUIRED_RE（窄族），保证不因依赖缺失喊不应。
+ * 单音节 zhu 一律不算唤醒（用户口径）。副作用：「竹林深处」「朱丽叶」「祝你好运」
+ * 「猪会计」这类单字起头的正常话不再被当成在喊它。
+ */
+const WAKE_REQUIRED_RE = new RegExp('^(?:小[' + ZHU_NARROW + ']|[' + ZHU_NARROW + ']{2})')
+const WAKE_LOOSE_RE = new RegExp('(?:小[' + ZHU_WIDE + ']|[' + ZHU_WIDE + ']{2})')
+
 
 /**
  * 中文 ASR 同音误识归一表。
@@ -42,8 +121,11 @@ const HOMOPHONES = [
   [/换手歌|换收歌|换首哥|换守歌/g, '换首歌'],
   [/条过|跳锅|挑过/g, '跳过'],
   // 上下曲
-  [/上一瘦|上一受|上一手|上一收|上一守|上一寿|上一搜/g, '上一首'],
-  [/下一瘦|下一受|下一手|下一收|下一守|下一寿|下一搜/g, '下一首'],
+  // v2.8.98：ASR 对「X一首」的「首」自由发挥——真机/TTS 实测样本里出现过
+  // 下一肘 / 下一轴 / 上一搜… 这些组合没有正常词义，属 SAFE 级同音，可以全局归一。
+  // 「下一手 / 上一瘦」保留在 AMBIGUOUS（「下一手棋」「上一瘦了五斤」都成立）。
+  [/上一(?:收|守|寿|搜|轴|肘)/g, '上一首'],
+  [/下一(?:收|守|寿|搜|轴|肘)/g, '下一首'],
   [/上一取|上一区|上一趋/g, '上一曲'],
   [/下一取|下一区|下一趋/g, '下一曲'],
   // 播放 / 暂停 / 停止
@@ -74,8 +156,18 @@ const HOMOPHONES = [
  */
 const AMBIGUOUS_HOMOPHONES = [
   [/七个|七哥|七各/g, '切歌'],
+  // v2.8.97：TTS 语料实测（test/_probe/tts）——语速偏慢时「切歌」被认成「企业哥」：
+  // 「猪猪企业哥」不归一则判不出 next。三字组合无正常词义，只在指令比对时展开。
+  [/企业哥|企也哥|杰哥|杰歌|鞋歌/g, '切歌'],
   [/换手歌|换收歌|换首哥|换守歌/g, '换首歌'],
   [/上衣|上移|上义|上亿/g, '上一'],
+  // v2.8.98：真机「小猪下一首」的「下」被认成 侠/掐/甲/夏/吓（导朱侠一首 / 小猪侠一手），
+  // 以及「首」被认成 手/收/守/瘦/受/寿/搜/轴/肘（下一手 / 上一瘦）。
+  // 两类都有正常话（「大侠一手好剑」「下一手棋」「上一瘦了五斤」），只管指令比对；
+  // 归属靠 strictHit 的贴边闸门——归一后指令词必须贴句尾（rightSlack==0）才认。
+  [/[侠掐甲夏吓虾]一[首手收守瘦受寿搜轴肘]/g, '下一首'],
+  [/下一[手瘦受]/g, '下一首'],
+  [/上一[手瘦受]/g, '上一首'],
   [/音亮|音良|因量|阴凉/g, '音量'],
   [/单区|单取|单去/g, '单曲']
 ]
@@ -108,13 +200,51 @@ function stripWake(text) {
     for (const w of WAKE_WORDS) {
       if (s.startsWith(w)) { s = s.slice(w.length); break }
     }
+    // v2.8.97：字表没覆盖的拼音同音写法（晓猪/小蛛/朱朱…）在拼音层剥掉，
+    // 否则「晓猪下一首」的唤醒残余会挤占指令窗的贴边余量。
+    if (s === before && wakeShapeAt(s, 0)) s = s.slice(2)
     if (s === before) break
   }
   return s
 }
 
-/** 短句专用更宽的家族：单说一声「猪」常被 ASR 认成 主/住/逐/祝/煮（本人实测「猪静音」→「主静音」） */
+/** 短句专用更宽的家族（拼音层不可用时的兜底）：单说一声「猪」常被 ASR 认成 主/住/逐/祝/煮 */
 const WAKE_LOOSE = /猪|朱|珠|诸|竹|主|住|逐|祝|煮/
+
+/**
+ * v2.8.99：指令窗内的唤醒残渣清理（只在 opts.afterWake 时启用）。
+ * 实测（Paraformer 于「猪猪小猪下一首 / 吃完猪猪切歌」）：
+ *   我猪猪早猪下一首 / 我猪猪到猪下一首 / 吃完了猪猪切歌 / 我吃完了猪猪杰哥
+ * 句首先有口语前缀，再叠两遍唤醒残渣（第二遍常被听歪成 早猪 / 到猪），
+ * stripWake 只剥句首 → 指令词被挤到 pos=7，strictHit 的贴边闸门整条拒识。
+ * 唤醒此刻已由 KWS 确认，这里把「第一个两音节唤醒形态」之前的字一律当残渣丢弃。
+ */
+function stripWakeAgain(s) {
+  let t = s
+  for (let k = 0; k < 3; k++) {
+    const before = t
+    t = t.replace(/^(给我|帮我|请|麻烦|那个|嗯|啊|哎)/, '')
+    t = t.replace(new RegExp('^(?:小[' + ZHU_WIDE + ']|[' + ZHU_WIDE + ']{2})'), '')
+    if (t === before) break
+  }
+  // 仍贴着句首 1 字内的猪家族单字：唤醒被听成「早猪 / 到猪 / 猪」时的尾巴
+  const idx = t.search(new RegExp('[' + ZHU_WIDE + ']'))
+  if (idx >= 0 && idx <= 1) t = t.slice(idx + 1)
+  return t
+}
+
+function stripWakeResidue(text) {
+  const s = stripPolite(text)
+  if (!s) return s
+  if (wakeHeadOf(s) > 0) return stripWakeAgain(s)
+  // 句首找不到唤醒形态：允许最多 4 个字的口语前缀（我 / 吃完了 / 那个我）
+  const maxLead = Math.min(4, s.length - 2)
+  for (let i = 1; i <= maxLead; i++) {
+    if (!wakeShapeAt(s, i)) continue
+    return stripWakeAgain(s.slice(i + 2))
+  }
+  return stripWake(s)
+}
 
 /** 只在「判断这句话是不是在喊它」时用：礼貌前缀剥掉后，句首必须是唤醒词。
  * v2.8.91 修复误唤醒：旧版用「前 4 个字里出现 猪/朱/珠/诸/竹」判定，
@@ -129,20 +259,81 @@ function stripPolite(s) {
   return s
 }
 
+/**
+ * 句首是否出现「小猪 / 猪猪」这种两音节唤醒形态（拼音层，写法不限）。
+ * 返回命中的字数（2=小猪族、3=猪猪族、0=没喊）。
+ */
+function wakeHeadOf(s) {
+  const shape = wakeShapeAt(s, 0)
+  if (shape) return shape
+  // pinyin-pro 缺失时的字表兜底（不因依赖问题喊不应）
+  if (!PINYIN && s) {
+    if (new RegExp('^小[' + ZHU_NARROW + ']').test(s)) return 2
+    if (new RegExp('^[' + ZHU_NARROW + ']{2}').test(s)) return 3
+  }
+  return 0
+}
+
 function hasWakeWord(text) {
   const s = stripPolite(normalize(text))
   if (!s) return false
-  return WAKE_WORDS.some((w) => s.startsWith(w))
+  return wakeHeadOf(s) > 0
 }
 
+/**
+ * v2.8.97：loose 收窄——仍是「两音节唤醒形态」，但允许唤醒词前多一个语气/杂音字
+ * （ASR 常把「嗯小猪」「我小猪」的首字认成别的）。用途只剩：短句开窗兜底。
+ *
+ * 与旧版的差别：旧版是「句首是宽族单字就算」，所以「主静音」（= 单说一个猪 + 静音）
+ * 会开窗；用户口径要求至少「小猪 / 猪猪」，这类单音节一律不再算。
+ */
 function hasWakeLoose(text) {
   const s = stripPolite(normalize(text))
-  if (!s || s.length > 4) return false
-  // 整句只有 1~2 字：单说一声「猪」常被认成 主/住/祝/煮/逐，全家族放宽
-  if (s.length <= 2) return WAKE_LOOSE.test(s)
-  // 3~4 字（本人实测「猪静音」被写成「主静音」）：家族字必须落在句首，
-  // 避免「逐步推进」「祝你好运」这类正常词整句被当成在喊它
-  return WAKE_LOOSE.test(s[0])
+  if (!s || s.length < 2 || s.length > 5) return false
+  const maxLead = Math.min(2, s.length - 2)
+  for (let i = 0; i <= maxLead; i++) {
+    if (wakeShapeAt(s, i)) return true
+  }
+  if (!PINYIN) {
+    if (new RegExp('(?:小[' + ZHU_WIDE + ']|[' + ZHU_WIDE + ']{2})').test(s)) return true
+  }
+  return false
+}
+
+/** 命中的唤醒词原文（给事件/日志用）：截取唤醒形态那两个音节所在的字 */
+function wakeWordOf(text) {
+  const s = stripPolite(normalize(text))
+  if (!s) return ''
+  // v2.8.99：与 hasWakeIn 同口径（前 4 字内），否则「吃完了猪猪切歌」认得喊却报不出唤醒词
+  const idx = wakeIndexIn(s, 4)
+  return idx >= 0 ? s.slice(idx, idx + 2) : ''
+}
+
+/**
+ * v2.8.99：整句任意位置的唤醒形态（只给 KWS 哑火时的整句兜底路径用）。
+ * 实测：KWS 漏检时整句识别常带口语前缀，唤醒被推到第二个字往后
+ * （我猪猪早猪下一首 / 吃完了猪猪切歌），strict 的句首判定会 miss → 喊了没反应。
+ * 口径仍是「至少两个音节」（小+zhu 或 zhu+zhu），单字「猪」一律不认。
+ * @returns {number} 命中位置，-1=没喊
+ */
+function wakeIndexIn(s, maxLead = 4) {
+  if (!s) return -1
+  const top = Math.min(maxLead, s.length - 2)
+  for (let i = 0; i <= top; i++) {
+    if (wakeShapeAt(s, i)) return i
+  }
+  return -1
+}
+
+/** 兜底路径专用：句首或前 4 字内任意位置出现两音节唤醒形态即算喊了 */
+function hasWakeIn(text) {
+  const s = stripPolite(normalize(text))
+  if (!s || s.length < 2) return false
+  if (wakeIndexIn(s) >= 0) return true
+  if (!PINYIN) {
+    return new RegExp('(?:小[' + ZHU_WIDE + ']|[' + ZHU_WIDE + ']{2})').test(s)
+  }
+  return false
 }
 
 function numberFrom(text) {
@@ -346,8 +537,13 @@ function matchActionInText(rawBody) {
  * 规则与滑窗同构：指令词必须贴边（pos<=1 或 rightSlack==0 或 slack<=1），
  * 2 字指令词只认整句（exact1）或贴边 slack==0。
  */
-function strictHit(hit, body) {
+function strictHit(hit, body, opts = {}) {
   if (!hit) return null
+  // v2.8.98：指令窗内（afterWake）允许指令词前面残留最多 3 个「唤醒词被听歪」的字。
+  // 真机实测：窗内同一句常被整成「导朱侠一首」（小猪下一首 的 小→导、猪→朱、下→侠），
+  // 唤醒已由 KWS 确认，残渣却把指令词挤到 pos=2 / slack=2 —— 旧规则一律拒，等于喊了也没反应。
+  // 贴边约束照旧保留（指令词仍必须在句尾或无右余量），只是句首垃圾从 1 字放宽到 3 字。
+  const headSlack = opts.afterWake ? 3 : 1
   if (hit.how === 'exact' || hit.how === 'exact1') {
     if (hit.how === 'exact1') return hit // 整句就是指令词（含单字），最高置信
     // v2.8.95b：句尾语气词先剥掉再算贴边（matchAction 内部用 trimTail 归一过，
@@ -367,8 +563,13 @@ function strictHit(hit, body) {
       return null
     }
     const len = hit.len || 0
-    if (len >= 3 && (pos <= 1 || rightSlack === 0 || slack <= 1)) return hit
-    if (len === 2 && (pos <= 1 || rightSlack === 0 || slack === 0)) return hit
+    // v2.8.98b：headSlack 只放宽**句首**残留，绝不放宽句尾。
+    // 放宽 slack 会放过「大侠一手好剑」（→ 大下一首好剑，pos=1 rightSlack=2），
+    // 真机正例却都是「唤醒残渣在前、指令词收尾」（导朱侠一首 → 导朱下一首，rightSlack=0）。
+    // 所以：窗内必须 rightSlack===0；空闲沿用旧的 ≤1 尾巴余量。
+    const tailSlack = opts.afterWake ? 0 : 1
+    if (len >= 3 && pos <= headSlack && rightSlack <= tailSlack) return hit
+    if (len === 2 && slack === 0) return hit // 2 字指令只认整句，否则「下一站/下一步」全中
     return null
   }
   // 同音家族已由 HOMOPHONES 归一成 exact；剩下的「差一个字」一律不猜，歌词/闲聊最容易在这里误中。
@@ -382,15 +583,19 @@ function strictHit(hit, body) {
     const pos = hit.pos == null ? 0 : hit.pos
     const rightSlack = hit.rightSlack == null ? Math.max(0, slack) : hit.rightSlack
     if (dist === 0) {
-      if (len >= 3 && slack <= 2) return hit
+      if (len >= 3 && slack <= headSlack && (!opts.afterWake || rightSlack === 0)) return hit
       if (len === 2 && slack === 0) return hit // 2 字指令只有整句才算
       return null
     }
-    if (dist === 1 && len >= 3 && slack <= 1) {
-      // 近似命中必须贴边：句首（pos<=1，容忍一个语气字）或句尾（rightSlack===0）。
+    if (dist === 1 && len >= 3 && slack <= headSlack) {
+      // v2.8.98b：窗内的近似窗口一律不认（只认同音表归一后的精确命中）。
+      // 实测「剪下一段」「去哪里下一站」都是 dist=1 的巧合窗口，窗内放开就是误切歌；
+      // 真机正例（导朱侠一首 / 宝珠下一首…）全走 HOMOPHONES 归一后的 exact，不需要这条。
+      if (opts.afterWake) return null
+      // 近似命中必须贴边：句首（pos<=headSlack，容忍残留杂字）或句尾（rightSlack===0）。
       // v2.8.95b：句首贴边也要 rightSlack===0——「上移窗口」归一成「上一窗口」，
       // 窗口「上一窗」贴句首但后面跟「口」，是正常话；真指令剥唤醒后窗口右边没字。
-      if (pos <= 1 && rightSlack === 0) return hit
+      if (pos <= headSlack && rightSlack === 0) return hit
     }
     return null
   }
@@ -415,7 +620,8 @@ function extractSongQueryStrict(body) {
  */
 function parseVoiceCommand(text, opts = {}) {
   const raw = String(text || '')
-  const body = stripWake(normalize(raw))
+  const base = stripWake(normalize(raw))
+  const body = opts.afterWake ? stripWakeResidue(normalize(raw)) : base
 
   if (!body) return { action: 'empty', raw }
 
@@ -474,12 +680,12 @@ function parseVoiceCommand(text, opts = {}) {
   if (/^(关闭语音|退出语音|语音关)$/.test(body)) return { action: 'voiceOff', raw }
 
   // 高频动作：先整句词表 + 近似，再退到「句子里找命令词」（其余词当杂音）
-  const hit = opts.strict ? strictHit(matchAction(body), body) : matchAction(body)
+  const hit = opts.strict ? strictHit(matchAction(body), body, opts) : matchAction(body)
   if (hit) return { action: hit.action, raw, how: hit.how }
-  const windowHit = opts.strict ? strictHit(matchActionInText(body), body) : matchActionInText(body)
+  const windowHit = opts.strict ? strictHit(matchActionInText(body), body, opts) : matchActionInText(body)
   if (windowHit) return { action: windowHit.action, raw, how: windowHit.how, win: windowHit.win }
 
   return { action: 'unknown', raw }
 }
 
-module.exports = { parseVoiceCommand, normalize, stripWake, stripPolite, hasWakeWord, hasWakeLoose, levenshtein, matchAction, matchActionInText, strictHit }
+module.exports = { parseVoiceCommand, normalize, stripWake, stripPolite, hasWakeWord, hasWakeIn, hasWakeLoose, wakeIndexIn, wakeWordOf, syllableOf, stripWakeResidue, levenshtein, matchAction, matchActionInText, strictHit }

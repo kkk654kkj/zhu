@@ -11,7 +11,7 @@
  *  - 指令解析走 voice-intent.js（纯规则），不经过任何大模型。
  */
 const path = require('path')
-const { parseVoiceCommand, hasWakeWord, hasWakeLoose, normalize } = require('./voice-intent')
+const { parseVoiceCommand, hasWakeWord, hasWakeIn, hasWakeLoose, wakeWordOf, normalize } = require('./voice-intent')
 const { VadTracker, SAMPLE_RATE } = require('./voice-vad')
 const VOICE_MODEL = require('./voice-classifier')
 const VOICE_FILTER = require('./voice-filter')
@@ -42,6 +42,21 @@ const FB_MAX_SPEECH_MS = 2800
 const FB_END_SILENCE_MS = 400
 const FB_PREROLL_SAMPLES = SAMPLE_RATE * 0.3
 const PRE_ROLL_SAMPLES = SAMPLE_RATE * 0.4
+
+/* v2.8.97：唤醒复核（KWS 幻觉闸门）。
+ * 问题：KWS 词表里已经没有单音节「猪」，但实测它仍会把**单独一声 zhu** 解码成
+ * 两音节词（score=1.24 时 10 段单字猪里 2 段报「小猪」，详见 test/_probe/kws-sweep.mjs）。
+ * 这是 3.3M 小模型的固有幻觉，阈值调不动：1.24→2/10、1.58→1/10 且正例开始漏、1.92→4~7/10。
+ *
+ * 对策：KWS 命中后不直接开窗，先拿「命中瞬间最近 1.2 秒音频」跑一次 Paraformer 复核，
+ * 认出句首是「小猪/猪猪」这种两音节唤醒形态才开窗。实测（test/_probe/confirm-ring.mjs）：
+ *   窗=1.2s、命中即复核 → 单字猪 0/3 误放过、两音节正例 10/10 全中；
+ *   窗=1.2s 但延后 250ms → 正例误拒 6/10（音频尾巴混进杂音）；
+ *   窗=1.5s 延后 350ms → 正例误拒 1/10。
+ * 所以取「1.2s + 命中即复核」。复核 ASR 只要 20~30ms，代价可忽略。
+ * 截断实测（test/_probe/confirm-len.mjs）：短于 0.5s 的片段识别不稳（0.4s 还是「小镇/祝中国」），
+ * 1.2s 窗足够覆盖唤醒词本体 + 前后余量。 */
+const CONFIRM_WINDOW_SAMPLES = SAMPLE_RATE * 1.2
 // 单字唤醒吃的是「分帧对齐」的运气：同一段录音只改前置静音，单流只中 6/10。
 // 多开几条时间轴错开的流，各抽一次签（实测 2 条 8/10、3 条 9/10、4 条 10/10）。
 // 一条流每分钟音频只花 ~0.8% CPU，四条也就 3~4%，很划算。
@@ -125,6 +140,10 @@ class VoiceEngine {
     // 真机日志里出现过「什么了好贝」这种把声母切掉后的乱码。
     this.preRoll = []
     this.preRollSamples = 0
+    // v2.8.97：唤醒复核用的环形缓冲（最近 1.2 秒），与 preRoll 分开——复核要更长的上下文
+    this.confirmBuf = []
+    this.confirmBufSamples = 0
+    this.waking = false
     // v2.8.75 软件增益
     this.gain = 1
     this.gainLevel = 0
@@ -150,9 +169,14 @@ class VoiceEngine {
    *  ② strict 拒识时用本地小模型兜底（纯离线，不联网不上传）；
    *  ③ 小模型结果再过本地上下文闸门，只对低置信动作做约束；
    *  ④ 点歌用本地曲库再查一遍，查得到就规整到库内标题，查不到就不执行。
+   *
+   * v2.8.98：opts.afterWake —— 调用方已确认这句是「唤醒后的指令」（指令窗内 or
+   * 兜底刚刚在同句里验到唤醒词），此时给 strictHit 放宽句首残留 1→3 字。
+   * 真机实测窗内常出现「导朱侠一首」「小猪侠一首」，唤醒残渣占掉贴边余量后
+   * 旧规则整条拒识，表现为「喊了、也应了，但没执行」。
    */
-  resolveIntent(text) {
-    let intent = parseVoiceCommand(text, { strict: true })
+  resolveIntent(text, opts = {}) {
+    let intent = parseVoiceCommand(text, { strict: true, afterWake: !!opts.afterWake })
     let fromModel = false
     if ((intent.action === 'unknown' || intent.action === 'empty') && VOICE_MODEL) {
       const guess = VOICE_MODEL.confident(text)
@@ -214,22 +238,27 @@ class VoiceEngine {
   }
 
   scoreConfig() {
-    // 档位越高越灵敏：boost 越大、阈值越低（阈值越低越好触发）。
+    // 档位越高越灵敏：boost 固定在最优点、靠「阈值更低」换灵敏度。
     //
-    // v2.8.71 实测（真机录音「猪切割」逐档回放，keywords.txt 四条唤醒词）：
-    //   boost ≤2.8 时阈值 0.02~0.3 都能命中单字「猪」；
-    //   boost 一旦到 3.2，四条全部哑火 —— 加权过猛反而把关键词路径顶死。
-    // 所以 5 档上限压在 2.6，靠「阈值更低」换灵敏度，而不是继续堆 boost。
+    // v2.8.71 实测（真机录音逐档回放，旧四词表含单字「猪」）：
+    //   boost ≤2.8 时阈值 0.02~0.3 都能命中单字「猪」；boost 到 3.2 全部哑火。
     //
-    // v2.8.96：fan-noise 误唤醒实测后重定阈值曲线。5 档 0.045 几乎不设防——
-    // 风扇噪声都能凑出「猪」的声学分。下限从 0.045 抬到 0.12（最高档），
-    // 3 档默认从 0.195 抬到 0.24；boost 曲线保持 0.9+0.34*level 不变
-    //（v2.8.71 实测 boost>2.8 会顶死 KWS，5 档 2.6 仍在安全区）。
-    // 真喊「猪」的命中在 0.12 阈值下仍 4/4（唤醒词本身声学分远高于噪声）。
-    const level = this.sensitivity
+    // v2.8.96：fan-noise 误唤醒后把阈值下限抬到 0.12（最高档）、3 档默认 0.24。
+    //
+    // v2.8.97：唤醒词表去掉单字「猪」，改为六条双字以上唤醒词
+    //（小猪小猪小猪 / 小猪小猪 / 小猪猪 / 猪猪猪 / 小猪 / 猪猪）。
+    // 词更多 → 单条路径分配到的搜索预算更少，boost 曲线重扫：
+    //   score=1.24 时 17/18（「猪猪」慢速漏），1.58 时 18/18，
+    //   1.92 时 17/18，2.26/2.60 时也开始漏——boost 过高反而压掉长词。
+    // 所以 boost 固定 1.58（实测最优），档位灵敏度全部交给阈值；
+    // maxActivePaths 抬到 8（默认 4 会在六词表上漏检 3 例）。
+    // 误唤醒面：10 段×12 秒白噪/风扇/音乐/敲击在本曲线下 0 次误唤醒。
+    const level = Math.min(5, Math.max(1, Number(this.sensitivity) || 3))
     return {
-      keywordsScore: +(0.9 + level * 0.34).toFixed(2),
-      keywordsThreshold: +(0.27 - level * 0.03).toFixed(3)
+      keywordsScore: 1.58,
+      keywordsThreshold: +(0.27 - level * 0.03).toFixed(3),
+      maxActivePaths: 8,
+      numTrailingBlanks: 1
     }
   }
 
@@ -355,6 +384,9 @@ class VoiceEngine {
     this.noteMic(idleRms)
     if (Date.now() - this.lastCommandAt < WAKE_LOCKOUT_MS) return
     this.pushPreRoll(samples)
+    this.pushConfirmBuf(samples)
+    // 复核未回来之前不再重复触发 KWS 分支（同一句会被多条错位流各报一次）
+    if (this.waking) return
     let woke = false
     try {
       const lists = this.kwsStreams || (this.kwsStream ? [this.kwsStream] : [])
@@ -442,6 +474,16 @@ class VoiceEngine {
     while (this.preRollSamples > PRE_ROLL_SAMPLES && this.preRoll.length > 1) {
       const d = this.preRoll.shift()
       this.preRollSamples -= d.length
+    }
+  }
+
+  /** v2.8.97：唤醒复核环形缓冲（最近 1.2 秒，KWS 命中瞬间直接取它送 ASR） */
+  pushConfirmBuf(samples) {
+    this.confirmBuf.push(samples)
+    this.confirmBufSamples += samples.length
+    while (this.confirmBufSamples > CONFIRM_WINDOW_SAMPLES && this.confirmBuf.length > 1) {
+      const d = this.confirmBuf.shift()
+      this.confirmBufSamples -= d.length
     }
   }
 
@@ -553,6 +595,20 @@ class VoiceEngine {
   /** KWS 漏了就用整句识别再看一眼：句子里喊了它才算，没喊就静默丢掉 */
   async tryFallbackWake(chunks, speechMs = 0, early = false, segStartAt = 0) {
     if (this.fbBusy || this.mode !== 'idle' || !this.ready || !this.asr) return
+    // v2.8.98：KWS 正在做 ASR 复核（waking=true）时兜底不要再抢一遍。
+    // 实测量到同一句会报两次唤醒（KWS 命中 + 兜底「珠猪」），唤醒数 4 > 指令数 3：
+    // 复核还在 await，兜底已经把窗开了并 emit，随后复核通过又 emit 一遍。
+    // 挂件会闪两次、voice-log 记账也对不上；复核是主路径，这里让路并稍后重试。
+    if (this.waking) {
+      if (!early) {
+        setTimeout(() => {
+          if (this.mode === 'idle' && !this.fbBusy && !this.waking) {
+            this.tryFallbackWake(chunks, speechMs, false, segStartAt)
+          }
+        }, 150)
+      }
+      return
+    }
     this.fbBusy = true
     this.lastFallbackAt = Date.now()
     try {
@@ -560,16 +616,20 @@ class VoiceEngine {
       const text = await this.decodeSamples(merged)
       if (!text) return
       if (this.mode !== 'idle') return // 这期间 KWS 已经醒了，交给指令窗
-      // 短句（说话不到 1 秒）放宽：单说一个「猪」常被认成 主 / 住 / 祝，只看同音字
+      // v2.8.99：兜底路径的唤醒判定放宽到「整句前 4 字内出现两音节唤醒形态」。
+      // KWS 哑火时送进来的是整句识别结果，口语前缀会把唤醒词推到第二字往后
+      // （实测「我猪猪早猪下一首」「吃完了猪猪切哥」），句首判定会 miss → 喊了没反应。
+      // 口径没变：仍然要求 小猪 / 猪猪 两个音节，单说一个「猪」照样不认。
       const hitStrict = hasWakeWord(text)
+      const hitAny = hitStrict || hasWakeIn(text)
       const loose = speechMs > 0 && speechMs <= 1000 && hasWakeLoose(text)
-      if (!hitStrict && !loose) {
+      if (!hitAny && !loose) {
         this.log('[voice] fb miss "' + text + '"')
         return
       }
       this.log('[voice] fb hit "' + text + '"')
       this.fbGap = FB_MIN_GAP_MS
-      let intent = this.resolveIntent(text)
+      let intent = this.resolveIntent(text, { afterWake: hitAny })
       // v2.8.91：小模型兜底只允许在指令窗里救命令。空闲兜底路径上正常话被
       // 小模型误分类会**直接执行**（实测「逐步推进」被判成 seek），一律降级为
       // unknown，走下面的开窗/丢弃判定。
@@ -580,25 +640,27 @@ class VoiceEngine {
       // 只允许开窗等下一句，一律不得直接执行——loose 本身就是低置信信号。
       // v2.8.95b：「主静音」这条实测正样例救回——mute 类指令无副作用（主诉里
       // 本人喊不应是更痛的问题），且 strict 解析里静音必须整词命中，误伤面小。
-      const looseOnly = !hitStrict && loose
+      const looseOnly = !hitAny && loose
       if (looseOnly && intent.action !== 'empty' && intent.action !== 'unknown' &&
           intent.action !== 'mute' && intent.action !== 'unmute') {
         intent = Object.assign({}, intent, { action: 'unknown', looseOnlyDowngraded: true })
       }
       this.log('[voice] fallback(' + text + ') → ' + intent.action)
       const effective = intent.action !== 'empty' && intent.action !== 'unknown'
-      // v2.8.91：多字 loose 误判（「逐步推进」「朱丽叶」这类正常话，家族字恰好在句首）
-      // 一律静默丢弃——不开窗、不声纹、不执行。只有句首真是唤醒词，
-      // 或整句就剩一个字（喊它一声被 ASR 写歪），才开窗等下一句。
+      // v2.8.97：唤醒判定收紧到「至少两个字」——单说一个字不再开窗。
+      // 旧版这里 bare 分支专门放行「整句只剩一个字」的兜底唤醒（喊一声「猪」被 ASR 写歪），
+      // 现在与用户口径冲突（必须有 小猪 / 猪猪 这种才算召唤），整条分支删掉。
       if (!effective) {
-        const bare = normalize(text).replace(/^(给我|帮我|请|麻烦|那个|嗯|啊|哎)/, '').length <= 1
-        if (!hitStrict && !bare) {
+        if (!hitAny) {
           this.log('[voice] fb ambiguous "' + text + '" → 静默丢弃')
           return
         }
         if (early) return // 偷跑阶段先不弹窗，等正常收句再说
         if (!(await this.ownerOk(merged))) return
-        if (!this.reportWake(segStartAt)) return
+        // v2.8.98：await 期间 KWS 可能已经命中并进了复核（waking=true），
+        // 复核通过会自己开窗 —— 这里再报一次就是同一句两次唤醒（实测唤醒 4 > 指令 3）。
+        if (this.waking || this.mode !== 'idle') return
+        if (!this.reportWake(segStartAt, text)) return
         this.beginCommand('wake')
         return
       }
@@ -617,6 +679,9 @@ class VoiceEngine {
         return
       }
       if (early) this.resetFallback() // 偷跑命中：这一段已经用掉了，别再收一次
+      // v2.8.98：judgeGate 也是 await，期间 KWS 命中会自己开窗执行同一条指令。
+      // 这里再执行一遍 = 同一句话切两次歌；已被指令窗接管就交出去。
+      if (this.waking || this.mode !== 'idle') return
       // v2.8.92 审查 P2-3：reportWake 是这一段唯一的去重开关，返回值必须看。
       // 偷跑分支已经 emit 过时，150ms 重试/收句走到这里不能再执行第二遍指令。
       if (!this.reportWake(segStartAt)) return
@@ -702,11 +767,16 @@ class VoiceEngine {
     } catch { /* 日志失败不影响主流程 */ }
   }
 
-  /** 同一段里偷跑已经报过一次唤醒，收句时别再报第二遍。 */
-  reportWake(segStartAt) {
+  /** 同一段里偷跑已经报过一次唤醒，收句时别再报第二遍。
+   * v2.8.97：keyword 带出真实命中的唤醒词（小猪/猪猪…），日志与挂件提示不再一律写「猪」。 */
+  reportWake(segStartAt, text) {
     if (!!segStartAt && this.fbWokeSeg === segStartAt) return false
     this.fbWokeSeg = segStartAt
-    this.emit('voice:wake', { keyword: '猪', source: 'asr' })
+    let keyword = ''
+    try {
+      keyword = text ? wakeWordOf(text) : ''
+    } catch { keyword = '' }
+    this.emit('voice:wake', { keyword: keyword || '小猪', source: 'asr' })
     return true
   }
 
@@ -772,6 +842,35 @@ class VoiceEngine {
   }
 
   async onWake(keyword) {
+    // v2.8.97：KWS 命中先过 ASR 复核——单说一声「猪」被小模型幻觉成「小猪」是最主要的
+    // 误唤醒来源（实测 2/10），复核只看「命中瞬间最近 1.2 秒」这一点音频，
+    // 认出句首是 小猪/猪猪 才继续；认不出就静默丢掉并放开 KWS。
+    if (this.waking) return
+    this.waking = true
+    let confirmed = false
+    let confirmText = ''
+    try {
+      const win = this.mergeChunks(this.confirmBuf)
+      if (win && win.length >= SAMPLE_RATE * 0.4 && this.asr) {
+        confirmText = await this.decodeSamples(win)
+        confirmed = !!confirmText && hasWakeIn(confirmText)
+      } else {
+        // ASR 没就绪（模型还在加载）：不因复核缺失而喊不应，直接放行
+        confirmed = true
+      }
+    } catch {
+      confirmed = true
+    }
+    if (!confirmed) {
+      this.waking = false
+      this.logDecision({ mode: 'wake', raw: keyword, action: 'wake-reject',
+        how: 'asr-confirm', speaker: null, gate: 'reject', confirm: confirmText })
+      this.log('[voice] wake 复核未通过 kws=' + JSON.stringify(keyword) +
+        ' asr=' + JSON.stringify(confirmText) + ' —— 静默丢弃')
+      this.rotateKws()
+      return
+    }
+    if (confirmText) this.log('[voice] wake 复核通过 asr=' + JSON.stringify(confirmText))
     // v2.8.92：唤醒声纹降级为 shadow（只记日志，恒放行）。
     // v2.8.91 真机实测：真实链路（远场 + 放歌背景）本人分数只有 0.09~0.45，
     // 0.60 硬拦把本人全部拒掉（用户喊猪没用）。KWS 命中本身已是一道声学匹配，
@@ -787,6 +886,7 @@ class VoiceEngine {
         const sc = await this.speaker.score(merged, SAMPLE_RATE)
         const floor = this.speaker.threshold - SPK_GATE_DELTA
         if (sc != null && sc < floor) {
+          this.waking = false
           this.logDecision({ mode: 'wake', raw: keyword, action: 'wake-blocked',
             how: 'kws', speaker: sc, gate: 'reject' })
           this.log('[voice] wake 被声纹拦（非人声） score=' + sc.toFixed(4) +
@@ -800,6 +900,7 @@ class VoiceEngine {
     // v2.8.71：唤醒命中后必须换一条**新的** KWS 流。
     // 同一条流命中过一次之后，后续整段音频全部漏检；只有 createStream() 换新流才 4/4 全中。
     this.rotateKws()
+    this.waking = false
     this.beginCommand('wake')
     this.emit('voice:wake', { keyword })
   }
@@ -810,6 +911,10 @@ class VoiceEngine {
     // 带上唤醒瞬间的前 0.4 秒：宁可多一段「猪」，也别从词中间开始截
     this.cmdChunks = this.preRoll.slice()
     this.cmdSamples = this.preRollSamples
+    // v2.8.97：复核缓冲只服务「唤醒那一刻」，进指令窗就清空，免得下一条指令的
+    // 复核拿到上一句的旧音频（否则「下一首」之后的野音频会被当成唤醒证据）
+    this.confirmBuf = []
+    this.confirmBufSamples = 0
     this.finishing = false
     this.speculating = false
     this.preDecoded = null
@@ -859,7 +964,8 @@ class VoiceEngine {
       const merged = this.applyGate(this.mergeChunks(this.cmdChunks))
       const text = await this.decodeSamples(merged)
       if (!text || this.mode === 'idle' || this.mode !== mode) return
-      const intent = this.resolveIntent(text)
+      // v2.8.98：指令窗内的话语本来就是「唤醒之后说的话」，给贴边判定放宽唤醒残渣
+      const intent = this.resolveIntent(text, { afterWake: true })
       const exact = intent.how === 'exact' || intent.how === 'exact1'
       if (!exact) return
       if (!intent.action || intent.action === 'unknown' || intent.action === 'empty') return
@@ -904,7 +1010,7 @@ class VoiceEngine {
         merged = this.applyGate(this.mergeChunks(chunks))
         text = await this.decodeSamples(merged)
       }
-      const intent = pre ? pre.intent : this.resolveIntent(text)
+      const intent = pre ? pre.intent : this.resolveIntent(text, { afterWake: true })
       this.log('[voice] ' + mode + ' → ' + JSON.stringify(text))
       // v2.8.91：指令窗执行闸门。误唤醒（噪声/歌词 KWS 误中）后开窗，
       // 窗内的环境音/别人说话被识别成「下一首/暂停」会直接执行——用户主诉的
