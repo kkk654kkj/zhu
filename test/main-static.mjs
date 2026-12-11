@@ -1217,13 +1217,13 @@ function main() {
       /if \(peak < Math\.max\(0\.06, floor \* 4\)\)/.test(engine71) &&
       /this\.vad\.noiseFloor \* 1\.25/.test(engine71))
     const lowSnr = spawnSync(process.execPath, ['test/voice-lowsnr.mjs'], { cwd: ROOT, encoding: 'utf8' })
-    ok('低信噪比回归 voice-lowsnr（峰值 0.018 + 底噪 0.006 也要唤醒）',
+    ok('低信噪比回归 voice-lowsnr（v2.8.99 两音节 fixture：×0.08 + 白噪 0.002 也要唤醒）',
       lowSnr.status === 0, (lowSnr.stdout || '').trim().split('\n').slice(-1)[0])
     const latRun = spawnSync(process.execPath, ['test/voice-latency.mjs'], { cwd: ROOT, encoding: 'utf8' })
     ok('延迟回归 voice-latency（说完 400ms 内执行，两条路径都要）',
       latRun.status === 0, (latRun.stdout || '').trim().split('\n').slice(-1)[0])
     const bareRun = spawnSync(process.execPath, ['test/voice-wake-bare.mjs'], { cwd: ROOT, encoding: 'utf8' })
-    ok('单字「猪」唤醒回归 voice-wake-bare（5 种前置静音至少 4/5 唤醒）',
+    ok('单字「猪」不唤醒回归 voice-wake-bare（5 种前置静音全部不许唤醒 + 猪猪/小猪必须唤醒）',
       bareRun.status === 0, (bareRun.stdout || '').trim().split('\n').slice(-1)[0])
     const gateRun = spawnSync(process.execPath, ['test/voice-gate.mjs'], { cwd: ROOT, encoding: 'utf8' })
     ok('噪声闸门运行时单测 voice-gate（6 项：噪声压到 15% / 人声原样 / 太轻不闸）',
@@ -1232,7 +1232,7 @@ function main() {
     ok('软件增益运行时单测 voice-gain（7 项：×0.05 也要能唤醒 / 不破音 / 上限 ×6）',
       gainRun.status === 0, (gainRun.stdout || '').trim().split('\n').slice(-1)[0])
     const fbRun = spawnSync(process.execPath, ['test/voice-fallback.mjs'], { cwd: ROOT, encoding: 'utf8' })
-    ok('整句识别兜底运行时单测 voice-fallback（6 项：KWS 哑火也能唤醒 / 没喊它不执行）',
+    ok('整句识别兜底运行时单测 voice-fallback（25 项：KWS 哑火也能唤醒 / 单字不唤醒 / 口语前缀也能唤醒）',
       fbRun.status === 0, (fbRun.stdout || '').trim().split('\n').slice(-1)[0])
     ok('v2.8.73：唤醒同音（朱/珠/诸/竹）与五个高频动作的近似匹配',
       /const WAKE_WORDS = \[/.test(read('src/main/voice-intent.js')) &&
