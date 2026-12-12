@@ -1059,22 +1059,20 @@ function main() {
       /--unpack-dir "src\/assets\/voice"/.test(stage65) &&
       /app\.asar\.unpacked/.test(deploy65) &&
       /app\.asar\.unpacked/.test(engine65))
+    // v2.8.101：KWS 词表与离线 Paraformer 随双模型链路一起删除，只剩一条流式 transducer
     const modelFiles = [
-      'src/assets/voice/kws/keywords.txt',
-      'src/assets/voice/kws/tokens.txt',
-      'src/assets/voice/asr/model.int8.onnx',
-      'src/assets/voice/asr/tokens.txt'
+      'src/assets/voice/asr-stream/encoder.int8.onnx',
+      'src/assets/voice/asr-stream/decoder.onnx',
+      'src/assets/voice/asr-stream/joiner.int8.onnx',
+      'src/assets/voice/asr-stream/tokens.txt',
+      'src/assets/voice/asr-stream/bpe.model'
     ]
-    ok('v2.8.65：离线模型与自定义唤醒词文件齐备',
+    ok('v2.8.65/2.8.101：离线流式模型齐备，旧 KWS / 离线 ASR 资产已清掉',
       modelFiles.every((f) => {
         try { return fs.statSync(path.join(ROOT, f)).size > 0 } catch { return false }
       }) &&
-      /@小猪小猪小猪/.test(tryRead65('src/assets/voice/kws/keywords.txt')) &&
-      /@小猪小猪/.test(tryRead65('src/assets/voice/kws/keywords.txt')) &&
-      // v2.8.97：唤醒词去单字——文件里必须有「@小猪」「@猪猪」，且没有单字行「@猪」
-      /@小猪/.test(tryRead65('src/assets/voice/kws/keywords.txt')) &&
-      /@猪猪/.test(tryRead65('src/assets/voice/kws/keywords.txt')) &&
-      !/@猪\s*$/m.test(tryRead65('src/assets/voice/kws/keywords.txt')))
+      !fs.existsSync(path.join(ROOT, 'src/assets/voice/kws')) &&
+      !fs.existsSync(path.join(ROOT, 'src/assets/voice/asr')))
   }
 
   {
@@ -1090,7 +1088,6 @@ function main() {
     const engine71 = read('src/main/voice-engine.js')
     const css71 = read('src/renderer/css/voice-widget.css')
     const widget71 = read('src/renderer/js/voice-widget.js')
-    const kw71 = read('src/assets/voice/kws/keywords.txt')
     ok('v2.8.71：prev 支持 force，语音「上一首」绕开「超过 3 秒回本曲」',
       /prev\(force = false\) \{/.test(player71) &&
       /if \(!force && this\.audio\.currentTime > 3\) \{ this\.seek\(0\); return \}/.test(player71) &&
@@ -1104,30 +1101,28 @@ function main() {
     ok('v2.8.71：finishCommand 清定时器 + 可重入守卫（端点与兜底不再双发）',
       /if \(this\.finishing\) return[\s\S]{0,160}?clearTimeout\(this\.cmdTimer\)/.test(engine71) &&
       /this\.finishing = false/.test(engine71))
-    ok('v2.8.71/2.8.72：唤醒命中与指令收工都换新 KWS 流（同一条流命中过之后整段漏检）',
-      // v2.8.96：onWake 里加了声纹拦截，rotateKws 距离变远——窗口放宽到 1400
-      // v2.8.100：唤醒点声纹/复核双闸门降级为 shadow（只落日志），注释变长——窗口放宽到 4200
-      /onWake\(keyword\) \{[\s\S]{0,4200}?this\.rotateKws\(\)/.test(engine71) &&
-      /rotateKws\(\) \{[\s\S]{0,120}?if \(!this\.kws\) return[\s\S]{0,400}?this\.kws\.createStream\(\)/.test(engine71) &&
-      /this\.rotateKws\(\)[\s\S]{0,120}?this\.status\('ready'\)/.test(engine71) &&
+    ok('v2.8.71/2.8.101：唤醒命中与指令收工都换新流（同一条流命中过之后整段漏检）',
+      /onWake\([\s\S]{0,2600}?this\.resetStream\(\)/.test(engine71) &&
+      /async finishCommand\([\s\S]{0,3000}?this\.resetStream\(\)/.test(engine71) &&
+      /resetStream\(\) \{[\s\S]{0,600}?this\.rec\.createStream\(\)/.test(engine71) &&
+      !/rotateKws/.test(engine71) &&
       !/KWS_ROTATE_SAMPLES/.test(engine71) &&
       /WAKE_LOCKOUT_MS = 250/.test(engine71))
-    ok('v2.8.73/2.8.74/2.8.99：整句识别兜底接在 KWS 漏检之后（喊了猪没反应时靠 ASR 捞回来）',
-      /const \{ parseVoiceCommand, hasWakeWord, hasWakeIn, hasWakeLoose, wakeWordOf, normalize \} = require\('\.\/voice-intent'\)/.test(engine71) &&
-      /if \(!woke && this\.mode === 'idle'\) this\.trackFallback\(samples, sampleRate, idleRms\)/.test(engine71) &&
-      /async tryFallbackWake\(chunks, speechMs = 0/.test(engine71) &&
-      /const loose = speechMs > 0 && speechMs <= 1000 && hasWakeLoose\(text\)/.test(engine71) &&
-      /const hitStrict = hasWakeWord\(text\)/.test(engine71) &&
-      /const hitAny = hitStrict \|\| hasWakeIn\(text\)/.test(engine71) &&
-      /if \(!hitAny && !loose\) \{/.test(engine71) &&
-      /decodeSamples\(merged\)/.test(engine71))
-    ok('v2.8.74：兜底阈值放宽 + 长句截断 + 固定间隔 + 麦克风电平体检（给日志留证据）',
-      /Math\.max\(0\.006, this\.vad\.noiseFloor \* 1\.25\)/.test(engine71) &&
-      /this\.fireFallback\(this\.fbSeg, this\.fbSpeechMs, this\.fbPeak\)/.test(engine71) &&
-      /const FB_MIN_GAP_MS = 600/.test(engine71) &&
-      !/FB_MAX_GAP_MS/.test(engine71) &&
-      /noteMic\(rms\)/.test(engine71) &&
-      /\[voice\] mic avg=/.test(engine71))
+    ok('v2.8.101：单模型流式链路（唤醒与指令共用一条 transducer 流，兜底路径已删）',
+      /const \{ parseVoiceCommand, wakeWordOf, normalize \} = require\('\.\/voice-intent'\)/.test(engine71) &&
+      /this\.rec = new this\.sherpa\.OnlineRecognizer\(cfg\)/.test(engine71) &&
+      /transducer: \{/.test(engine71) &&
+      /modelingUnit: 'bpe'/.test(engine71) &&
+      /bpeVocab: path\.join\(dir, 'bpe\.model'\)/.test(engine71) &&
+      /decodingMethod: 'greedy_search'/.test(engine71) &&
+      /enableEndpoint: 0/.test(engine71) &&
+      !/KeywordSpotter/.test(engine71) && !/OfflineRecognizer/.test(engine71) &&
+      !/tryFallbackWake|trackFallback|fireFallback|decodeSamples/.test(engine71))
+    ok('v2.8.74/2.8.101：麦克风电平体检 + 尾音 hangover（句尾不被立刻关门）',
+      /this\.noteMic\(idleRms\)/.test(engine71) &&
+      /\[voice\] mic avg=/.test(engine71) &&
+      /const GATE_HOLD_MS = 700/.test(engine71) &&
+      /this\.gateHoldUntil = Date\.now\(\) \+ GATE_HOLD_MS/.test(engine71))
     ok('v2.8.75：软件增益（AGC）接在麦克风入口，抬升有上限且限幅',
       /samples = this\.applyGain\(samples\)/.test(engine71) &&
       /updateGain\(samples\) \{/.test(engine71) &&
@@ -1147,31 +1142,30 @@ function main() {
       /getContext:\s*\(/.test(read('src/main/main.js')) &&
       /recentActions: voiceRecentActions\.slice\(\)/.test(read('src/main/main.js')) &&
       fs.existsSync(path.join(ROOT, 'src/assets/voice/intent/intent-model.json')))
-    ok('v2.8.90/2.8.100：本地声纹排他（档案只在 userData，唤醒点只记账不拦截）',
+    ok('v2.8.90/2.8.101：本地声纹排他（档案只在 userData，唤醒点异步记账且绝不拦开窗）',
       /VOICE_SPEAKER = require\('.\/voice-speaker'\)/.test(engine71) &&
-      // v2.8.100：唤醒点声纹从「低分静默丢弃」降级为 shadow——只落 wake-shadow 日志，恒开窗。
-      // 依据：真机唤醒点本人 score 0.09~0.21 与陌生人 0.08~0.14 完全重叠，0.25 拦截线把本人 100% 拦死
-      //（真实日志 120 条里 108 条 wake-blocked）。执行闸门（judgeGate）照旧把关。
-      /this\.speaker\.score\(merged, SAMPLE_RATE\)/.test(engine71) &&
-      /action: 'wake-shadow'/.test(engine71) &&
+      // v2.8.101：唤醒点声纹丢到微任务里算，只写日志、不 await、不参与判定。
+      // 依据：真机唤醒点本人 score 0.09~0.21 与陌生人 0.08~0.14 完全重叠，
+      // 任何阈值都会把本人拦死（旧版 120 条日志里 115 条真喊被闸门吃掉）。
+      /Promise\.resolve\(\)[\s\S]{0,120}?\.then\(\(\) => this\.speaker\.score\(merged, SAMPLE_RATE\)\)/.test(engine71) &&
+      /this\.beginCommand\('wake', CMD_WINDOW_MS, \{ keepStream: true \}\)/.test(engine71) &&
+      !/action: 'wake-shadow'/.test(engine71) &&
       !/action: 'wake-blocked'/.test(engine71) &&
       fs.existsSync(path.join(ROOT, 'src/assets/voice/speaker/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx')) &&
       !/voice-speaker\.json[\s\S]{0,400}assets\/voice/.test(engine71))
-    ok('v2.8.77/2.8.78：多流错位唤醒 + 兜底 180ms 起收',
-      /const KWS_STAGGERS = \[0, 120, 240, 360\]/.test(engine71) &&
-      /this\.kwsStreams = streams/.test(engine71) &&
-      /for \(const stream of lists\)/.test(engine71) &&
-      /const FB_MIN_SPEECH_MS = 180/.test(engine71))
-    ok('v2.8.78：模型加载完就直接用多流（首句不白跑单流）',
-      /this\.kws = new this\.sherpa\.KeywordSpotter\(kwsCfg\)[\s\S]{0,300}?this\.rotateKws\(\)/.test(engine71) &&
-      !/this\.kwsStream = this\.kws\.createStream\(\)\n\s*this\.asr/.test(engine71))
-    ok('v2.8.78：延迟优化（偷跑识别 / 四条错位流 / 端点 450ms / 块 2048）',
-      /const SPECULATE_AT_MS = 250/.test(engine71) &&
-      /async trySpeculate\(\) \{/.test(engine71) &&
+    ok('v2.8.77/2.8.101：多流错位全部撤掉（流式识别器一条流就够，不再需要 4 条时间轴）',
+      !/KWS_STAGGERS/.test(engine71) &&
+      !/kwsStreams/.test(engine71) &&
+      !/FB_MIN_SPEECH_MS|FB_END_SILENCE_MS/.test(engine71) &&
+      /this\.stream = this\.rec\.createStream\(\)/.test(engine71))
+    ok('v2.8.78/2.8.101：模型加载完就建流（首句不白跑）',
+      /this\.rec = new this\.sherpa\.OnlineRecognizer\(cfg\)[\s\S]{0,200}?this\.resetStream\(\)/.test(engine71) &&
+      !/this\.rec = new this\.sherpa\.OnlineRecognizer\(cfg\)[\s\S]{0,200}?this\.asr/.test(engine71))
+    ok('v2.8.78/2.8.101：延迟优化（认出指令即收工 / 端点 450ms / 块 2048）',
       /this\.finishCommand\(true\)/.test(engine71) &&
-      /KWS_STAGGERS = \[0, 120, 240, 360\]/.test(engine71) &&
+      /const CMD_SETTLE_MS = 150/.test(engine71) &&
+      /const DRAIN_MS = 260/.test(engine71) &&
       /new VadTracker\(\{ endSilenceMs: 450 \}\)/.test(engine71) &&
-      /const FB_END_SILENCE_MS = 400/.test(engine71) &&
       /createScriptProcessor\(2048, 1, 1\)/.test(read('src/renderer/js/voice-widget.js')))
     ok('v2.8.81：语音小球换成 7k7k 小猫 + 点击/拖动动效',
       /class="voice-face"/.test(read('src/renderer/index.html')) &&
@@ -1215,16 +1209,19 @@ function main() {
       fs.statSync(path.join(ROOT, 'src/assets/icon-256.png')).size === 140933 &&
       fs.statSync(path.join(ROOT, 'src/assets/icon-48.png')).size === 6269 &&
       fs.statSync(path.join(ROOT, 'src/assets/icon-16.png')).size === 1160)
-    ok('v2.8.79：AGC 上限 12 + 峰值守卫 / 闸门信噪比守卫 / 兜底阈值 1.25×底噪',
+    ok('v2.8.79/2.8.101：AGC 上限 12 + 峰值守卫 / 闸门信噪比守卫 / 指令窗门限只看噪声底',
       /const AGC_MAX = 12/.test(engine71) &&
-      /AGC_PEAK_CEIL/.test(engine71) &&
+      /const AGC_PEAK_CEIL = 0\.95/.test(engine71) &&
+      /g = Math\.min\(g, AGC_PEAK_CEIL \/ peak\)/.test(engine71) &&
       /if \(peak < Math\.max\(0\.06, floor \* 4\)\)/.test(engine71) &&
-      /this\.vad\.noiseFloor \* 1\.25/.test(engine71))
+      // v2.8.101：指令窗「还在说话」判据统一走 thresholdForCommand（噪声底 × floorFactor + 本窗最大 RMS 45%）
+      /rms >= this\.vad\.thresholdForCommand\(\)/.test(engine71) &&
+      /thresholdForCommand\(\) \{[\s\S]{0,400}?this\.rmsPeak \* 0\.45/.test(read('src/main/voice-vad.js')))
     const lowSnr = spawnSync(process.execPath, ['test/voice-lowsnr.mjs'], { cwd: ROOT, encoding: 'utf8' })
     ok('低信噪比回归 voice-lowsnr（v2.8.99 两音节 fixture：×0.08 + 白噪 0.002 也要唤醒）',
       lowSnr.status === 0, (lowSnr.stdout || '').trim().split('\n').slice(-1)[0])
     const latRun = spawnSync(process.execPath, ['test/voice-latency.mjs'], { cwd: ROOT, encoding: 'utf8' })
-    ok('延迟回归 voice-latency（说完 400ms 内执行，两条路径都要）',
+    ok('延迟回归 voice-latency（说完 650ms 内执行，两条路径都要）',
       latRun.status === 0, (latRun.stdout || '').trim().split('\n').slice(-1)[0])
     const bareRun = spawnSync(process.execPath, ['test/voice-wake-bare.mjs'], { cwd: ROOT, encoding: 'utf8' })
     ok('单字「猪」不唤醒回归 voice-wake-bare（5 种前置静音全部不许唤醒 + 猪猪/小猪必须唤醒）',
@@ -1235,9 +1232,9 @@ function main() {
     const gainRun = spawnSync(process.execPath, ['test/voice-gain.mjs'], { cwd: ROOT, encoding: 'utf8' })
     ok('软件增益运行时单测 voice-gain（7 项：×0.05 也要能唤醒 / 不破音 / 上限 ×6）',
       gainRun.status === 0, (gainRun.stdout || '').trim().split('\n').slice(-1)[0])
-    const fbRun = spawnSync(process.execPath, ['test/voice-fallback.mjs'], { cwd: ROOT, encoding: 'utf8' })
-    ok('整句识别兜底运行时单测 voice-fallback（25 项：KWS 哑火也能唤醒 / 单字不唤醒 / 口语前缀也能唤醒）',
-      fbRun.status === 0, (fbRun.stdout || '').trim().split('\n').slice(-1)[0])
+    const fanRun = spawnSync(process.execPath, ['test/voice-fan-noise.mjs'], { cwd: ROOT, encoding: 'utf8' })
+    ok('误唤醒压测 voice-fan-noise（45 项：底噪门限封顶 / 文本层唤醒形态 / 周族需配指令）',
+      fanRun.status === 0, (fanRun.stdout || '').trim().split('\n').slice(-1)[0])
     ok('v2.8.73：唤醒同音（朱/珠/诸/竹）与五个高频动作的近似匹配',
       /const WAKE_WORDS = \[/.test(read('src/main/voice-intent.js')) &&
       /'诸', '竹'/.test(read('src/main/voice-intent.js')) &&
@@ -1251,16 +1248,17 @@ function main() {
     const wakeRun = spawnSync(process.execPath, ['test/voice-wake-repeat.mjs'], { cwd: ROOT, encoding: 'utf8' })
     ok('唤醒可重复性运行时单测 voice-wake-repeat（7 项：连喂三遍 + 收工紧接再喊都要唤醒）',
       wakeRun.status === 0, (wakeRun.stdout || '').trim().split('\n').slice(-1)[0])
-    ok('v2.8.71/2.8.97：唤醒词表去掉单字「猪」，boost 定档 1.58（实测最优）',
-      // v2.8.97：六条双字唤醒词平摊搜索预算，boost 曲线重扫后固定 1.58，
-      // 档位灵敏度全部交给阈值（0.27 - level*0.03，5 档 0.12）。
-      /keywordsScore: 1\.58/.test(engine71) &&
-      /keywordsThreshold: \+\(0\.27 - level \* 0\.03\)/.test(engine71) &&
-      /maxActivePaths: 8/.test(engine71) &&
-      // 单字「猪」必须彻底不在词表里（用户口径：至少 小猪 / 猪猪 才呼出）
-      !/zh ū @猪\n/.test(kw71) && !/@猪$/.test(kw71.trim()) &&
-      /x iǎo zh ū x iǎo zh ū x iǎo zh ū @小猪小猪小猪/.test(kw71) &&
-      /x iǎo zh ū @小猪/.test(kw71) && /zh ū zh ū @猪猪/.test(kw71) && !/:\d/.test(kw71))
+    ok('v2.8.101：唤醒判定改到文本层，单字绝不唤醒（小猪/猪猪 两个音节才开窗）',
+      // 旧 KWS 词表与 boost 参数全删；现在靠识别出的文字配字表判形态，
+      // 单字「猪」不可能命中两音节正则（用户口径：至少 小猪 / 猪猪 才呼出）。
+      /const WAKE_XIAO = '小晓筱'/.test(engine71) &&
+      /const WAKE_ZHU = '猪朱诸珠竹茱'/.test(engine71) &&
+      /const WAKE_ZHOU = '周洲舟'/.test(engine71) &&
+      engine71.includes("const WAKE_ZHU_RE = new RegExp('[' + WAKE_XIAO + '][' + WAKE_ZHU + ']") &&
+      engine71.includes("WAKE_ZHOU_RE = new RegExp('^(?:那个|嗯|啊|哎|来|我)?") &&
+      /function wakeShapeIn\(text\)/.test(engine71) &&
+      /module\.exports = \{ VoiceEngine, assetsDir, SAMPLE_RATE, wakeShapeIn \}/.test(engine71) &&
+      !/keywordsScore|keywordsThreshold|maxActivePaths/.test(engine71))
     ok('v2.8.71/2.8.75：麦克风关降噪与浏览器增益，软件增益由主进程做',
       /noiseSuppression: false/.test(widget71) &&
       /autoGainControl: false/.test(widget71) &&

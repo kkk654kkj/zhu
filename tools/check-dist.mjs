@@ -36,10 +36,17 @@ for (const f of soft) {
   const ok = fs.existsSync(path.join(dir, f))
   console.log((ok ? '· ' : '· ') + f + (ok ? '' : '（可选，缺失）'))
 }
-// v2.8.65：语音版必须把模型与原生 addon 放在 app.asar.unpacked
-const voiceModel = path.join(dir, 'resources/app.asar.unpacked/src/assets/voice/asr/model.int8.onnx')
-if (fs.existsSync(voiceModel)) {
-  console.log('✓ 离线语音模型（app.asar.unpacked）')
+// v2.8.65/v2.8.101：语音版必须把模型与原生 addon 放在 app.asar.unpacked
+// v2.8.101 换成单模型流式 transducer（KWS 与离线 Paraformer 已删）
+const voiceBase = path.join(dir, 'resources/app.asar.unpacked/src/assets/voice')
+const voiceStream = path.join(voiceBase, 'asr-stream/encoder.int8.onnx')
+if (fs.existsSync(voiceStream)) {
+  console.log('✓ 离线流式语音模型（app.asar.unpacked/asr-stream）')
+  for (const f of ['decoder.onnx', 'joiner.int8.onnx', 'tokens.txt', 'bpe.model']) {
+    const ok = fs.existsSync(path.join(voiceBase, 'asr-stream', f))
+    console.log((ok ? '  ✓ ' : '  ✗ ') + 'asr-stream/' + f)
+    if (!ok) bad++
+  }
 } else {
   console.log('· 离线语音模型（未随此版本分发）')
 }

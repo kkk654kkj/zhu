@@ -32,3 +32,6 @@ desktop.ini
 # ---- 本地探针 / 测试临时目录 ----
 .tmp-test/
 test/_probe/
+
+# ---- 流式语音模型（148MB，超 GitHub 单文件 100MB 上限，只随安装包分发）----
+src/assets/voice/asr-stream/

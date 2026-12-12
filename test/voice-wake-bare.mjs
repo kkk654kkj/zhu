@@ -5,9 +5,9 @@
  *
  * 用户口径（v2.8.97）：「本地版语音呼出召唤词把单字猪去掉，至少出现小猪或者猪猪这种召唤词再呼出」。
  * 旧版（v2.8.77）为了灵敏度把单字「猪」也当唤醒词写进 KWS 词表，并用兜底放行单音节——
- * 本次全部作废：
- *   ① KWS 词表只留两音节形态（小猪 / 猪猪 / 小猪猪 / 猪猪猪 / 小猪小猪 / 小猪小猪小猪）；
- *   ② 兜底整句识别的判定层（hasWakeWord / hasWakeLoose）也只认两音节，单音节静默丢弃；
+ * v2.8.101 换成单模型流式识别后，KWS 词表与兜底一起删除，判定改到文本层：
+ *   ① `wakeShapeIn` 只认 小+zhu 或 zhu+zhu 两个音节（单字「猪/朱/珠」一律 null）；
+ *   ② 周族（周/洲/舟）还要再过一道指令门才算唤醒；
  *   ③ 真机录音里那个单独的「猪」（8.05~8.62s）在 5 种前置静音下**一次都不许唤醒**，
  *      而「小猪」「猪猪」必须一次不少。
  *
@@ -110,14 +110,14 @@ ok('单喊一个「猪」，5 种前置静音下都不唤醒（旧版 4/5 唤醒
   ok('喊「小猪」必须唤醒', hit, hit ? 'wake=' + kw : '漏')
 }
 
-// ④ 静态契约：KWS 词表里不许出现单音节「猪」，必须有 小猪 / 猪猪
+// ④ 静态契约：文本层唤醒形态表不含单音节条目，只认两音节
 {
-  const kws = fs.readFileSync(path.join(ROOT, 'src/assets/voice/kws/keywords.txt'), 'utf8')
-  const lines = kws.split(/\r?\n/).filter((l) => l.trim())
-  ok('KWS 词表无单音节条目（旧版有「zh ū @猪」，会红）',
-    !lines.some((l) => /^zh ū\s*@/i.test(l.trim())), lines.join(' | '))
-  ok('KWS 词表含「小猪」「猪猪」两音节条目',
-    lines.some((l) => /@小猪$/.test(l)) && lines.some((l) => /@猪猪$/.test(l)), lines.length + ' 条')
+  const { wakeShapeIn } = require(path.join(ROOT, 'src/main/voice-engine.js'))
+  ok('单字「猪」在文本层不被判成唤醒（旧版词表有「zh ū @猪」，会红）',
+    wakeShapeIn('猪') === null && wakeShapeIn('小猪，') !== null && wakeShapeIn('猪猪') !== null,
+    JSON.stringify([wakeShapeIn('猪'), wakeShapeIn('小猪，'), wakeShapeIn('猪猪')]))
+  ok('单字「猪」不在唤醒字表正则里（只有 小+zhu 或 zhu+zhu 两音节）',
+    wakeShapeIn('朱') === null && wakeShapeIn('珠') === null && wakeShapeIn('猪下一首') === null)
 }
 // ⑤ 静态契约：兜底判定层不再有单音节放行分支
 {

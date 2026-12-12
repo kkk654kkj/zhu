@@ -1,18 +1,35 @@
 'use strict'
 /**
- * 离线语音引擎（master 本地版专用）。
+ * 离线语音引擎（master 本地版专用）· v2.8.101 单模型流式
  *
  * 设计要点：
  *  - 模型与原生 addon 全部本地，运行时零网络；加载失败只发状态，不让主进程崩。
- *  - KWS 常驻听唤醒词；命中后开指令窗；点击挂件另开一个更长的指令窗。
- *  - 指令窗不再「到点才识别」：说完静默 700ms 就立刻收工识别（voice-vad.js），
- *    整窗时长只是兜底上限，避免用户说完还要干等 6~8 秒（v2.8.71）。
- *  - 音频由渲染层 getUserMedia 采成 16kHz 单声道 Float32 后经 IPC 送进来。
- *  - 指令解析走 voice-intent.js（纯规则），不经过任何大模型。
+ *  - **一个大模型同时干两件事**：流式 Zipformer transducer（int8，148MB）常驻喂音频，
+ *    立刻吐出增量文本；文本里出现「小猪 / 猪猪」两音节形态就是唤醒，唤醒后同一句
+ *    继续吐字就是指令。不再有「KWS 关键词 + 离线 Paraformer 复核/识别」双模型链路。
+ *
+ * 为什么换掉 KWS（v2.8.101 实测依据，2026-12-12）：
+ *  ① 3.3M KWS 的误报与召回共用一个旋钮，压住误报必然牺牲召回：
+ *     18.3 分钟真实负例长流（3 首音乐 + 9 段含 zhu 音的正常话 + 4 段同类加噪 + 180 秒风扇底噪）
+ *     下 score=1.58/thr=0.12 → 9.86 次/小时误唤醒；score=3.0/thr=0.35 → 0 次/小时，
+ *     但干净正例召回从 22/22 掉到 8/22（喊十次只应四次）。同一语料流式 ASR 误唤醒 0.00 次/小时。
+ *  ② KWS 的失误形态是**不可复核的**：把「猪切割」报成「小猪」、把单字「猪」报成「猪猪」，
+ *     而 ASR 复核恰恰分不开单音节与两音节（5 段单字猪全被识别成「猪猪」），
+ *     真机上又把用户真喊的「猪猪」读成「出租/注重/蜘蛛」杀掉 7 次 —— 复核只能当观察，不能当闸门。
+ *  ③ 词表/声调变体毫无优化空间：四套词表（含声调变体）在同一 49 正 40 负语料上召回与误报完全一致。
+ *
+ * 流式指标（同机实测）：召回 15/15、负例误唤醒 0/20、18.25 分钟长负例 0.00 次/小时、
+ * 13.15ms/100ms 音频块（7.6 倍实时余量）。代价：内存 +239MB、常驻 CPU 约 14% 单核，
+ * 因此空闲时做**能量门控**：低于噪声底的块不进模型（省 CPU，也避免纯噪声被幻觉成词），
+ * 实测解码块降到 47%，CPU 均值 6.5%。
+ *
+ * 指令窗不再「到点才识别」：文本一出现精确命中就开始计静音，静默 150ms 就执行；
+ * 整窗时长只是兜底上限。
  */
 const path = require('path')
-const { parseVoiceCommand, hasWakeWord, hasWakeIn, hasWakeLoose, wakeWordOf, normalize } = require('./voice-intent')
-const { VadTracker, SAMPLE_RATE } = require('./voice-vad')
+const { parseVoiceCommand, wakeWordOf, normalize } = require('./voice-intent')
+const VOICE_VAD = require('./voice-vad')
+const { VadTracker, SAMPLE_RATE } = VOICE_VAD
 const VOICE_MODEL = require('./voice-classifier')
 const VOICE_FILTER = require('./voice-filter')
 const VOICE_SPEAKER = require('./voice-speaker')
@@ -32,52 +49,69 @@ const SPK_GATE_DELTA = 0.35
 // window/model 等低置信证据必须 score ≥ 拦截线+0.10（即 0.35）才放行。
 const SPK_GREY_BAND = 0.10
 
-/* v2.8.73：整句识别兜底。
- * 单字「猪」在 3.3M KWS 模型上本来就难（60~120ms 音频，跟 竹/主/住/逐 高度混淆）。
- * 所以空闲时另开一条「VAD 切句 → Paraformer 识别 → 看有没有喊它」的兜底：
- * KWS 漏了的「猪，下一首」，靠整句识别还能抓到。代价是每段人声多一次 ASR（约 100~200ms）。
- * 没喊它的一律静默丢弃（不弹「没听懂」），并且连续空转会自动降温拉长间隔。 */
-const FB_MIN_SPEECH_MS = 180
-const FB_MAX_SPEECH_MS = 2800
-const FB_END_SILENCE_MS = 400
-const FB_PREROLL_SAMPLES = SAMPLE_RATE * 0.3
 const PRE_ROLL_SAMPLES = SAMPLE_RATE * 0.4
+/* v2.8.101 能量门控。
+ * 门控关着（静音）时块不进模型，但保留最近 0.3 秒：一旦判定起音，就把这 0.3 秒补在
+ * 前面一起喂进去，避免把「猪」的声母切掉（旧版兜底的预卷也是这个道理）。
+ * 空闲解码累计超过 8 秒、或文本已经很长（音乐歌词幻觉）时，趁静音把流重置一次，
+ * 防止文本无限增长和上下文漂移。 */
+const GATE_KEEP_SAMPLES = SAMPLE_RATE * 0.3
+const IDLE_RESET_SAMPLES = SAMPLE_RATE * 8
+const IDLE_RESET_TEXT = 16
+// 文本命中指令后再等这么久静音就执行（VAD 自己还要到 450ms 才收工，这里不重复等）
+const CMD_SETTLE_MS = 150
+// 识别器滞后音频约 200~400ms：VAD 判「说完」后再留这么久排空，避免拿半句执行
+const DRAIN_MS = 260
+/* 唤醒门控的尾音保留：话音停下后继续喂这么久，让流式模型吐出最后一个字 */
+const GATE_HOLD_MS = 700
 
-/* v2.8.97：唤醒复核（KWS 幻觉闸门）。
- * 问题：KWS 词表里已经没有单音节「猪」，但实测它仍会把**单独一声 zhu** 解码成
- * 两音节词（score=1.24 时 10 段单字猪里 2 段报「小猪」，详见 test/_probe/kws-sweep.mjs）。
- * 这是 3.3M 小模型的固有幻觉，阈值调不动：1.24→2/10、1.58→1/10 且正例开始漏、1.92→4~7/10。
- *
- * 对策：KWS 命中后不直接开窗，先拿「命中瞬间最近 1.2 秒音频」跑一次 Paraformer 复核，
- * 认出句首是「小猪/猪猪」这种两音节唤醒形态才开窗。实测（test/_probe/confirm-ring.mjs）：
- *   窗=1.2s、命中即复核 → 单字猪 0/3 误放过、两音节正例 10/10 全中；
- *   窗=1.2s 但延后 250ms → 正例误拒 6/10（音频尾巴混进杂音）；
- *   窗=1.5s 延后 350ms → 正例误拒 1/10。
- * 所以取「1.2s + 命中即复核」。复核 ASR 只要 20~30ms，代价可忽略。
- * 截断实测（test/_probe/confirm-len.mjs）：短于 0.5s 的片段识别不稳（0.4s 还是「小镇/祝中国」），
- * 1.2s 窗足够覆盖唤醒词本体 + 前后余量。 */
-const CONFIRM_WINDOW_SAMPLES = SAMPLE_RATE * 1.2
-// 单字唤醒吃的是「分帧对齐」的运气：同一段录音只改前置静音，单流只中 6/10。
-// 多开几条时间轴错开的流，各抽一次签（实测 2 条 8/10、3 条 9/10、4 条 10/10）。
-// 一条流每分钟音频只花 ~0.8% CPU，四条也就 3~4%，很划算。
-const KWS_STAGGERS = [0, 120, 240, 360]
+/* 唤醒形态（文本层，两音节，单字不算）：
+ *   小猪 / 小朱 / 晓珠 …（小 + zhu 族）
+ *   猪猪 / 朱珠 / 珠竹 …（zhu 族两连）
+ * 字表取**声学上真的会写成 zhu 的那几个**，不收 主/住/逐/祝/煮：
+ * 流式识别很准，把这些放进来会与「主要」「逐渐」「祝福」撞车（旧版 KWS 词表正是踩这个坑）。 */
+const WAKE_XIAO = '小晓筱'
+const WAKE_ZHU = '猪朱诸珠竹茱'
+/* v2.8.101b：真机「猪猪」被这个模型稳定写成「周周」——
+ * test/fixtures/voice-zhuzhu-cut.wav 全程只吐「周周切」「周周切割」，
+ * 用不上 周 就等于用户喊「猪猪」时整个漏检（实测 2/3 真机唤醒样本靠 小猪 才中）。
+ * 周/洲/舟 与 zhu 同声母不同韵（zhōu），单字出现时不可能是唤醒词，
+ * 只有连读两次才算；再挡掉「这周周末 / 上周周末」这类常见连读后缀。
+ * 排除词按真机语料取：末（周末）、期（周期）、围、到、长、边、转、年、报、五、六、日。 */
+const WAKE_ZHOU = '周洲舟'
+const WAKE_ZHU_RE = new RegExp('[' + WAKE_XIAO + '][' + WAKE_ZHU + ']|[' + WAKE_ZHU + '][' + WAKE_ZHU + ']')
+/* 周族（zhōu）是**同音干扰族**，处置比猪族严：
+ *  ① 只认句首 —— 真机「猪猪」被写成「周周切」「周周切割」「周竹小猪下一首」都在句首；
+ *     「这周周末」「第三周期」这类周族在句中，句首限定天然挡掉。
+ *  ② 后面必须跟出真指令才算 —— 「周周都来开会。」这种正常话在流式里有一瞬间就是
+ *     光秃秃的「周周」，光看前缀必然误唤醒（实测 neg/zhouzhou_r0.wav 连红两轮）。
+ *     真人喊「猪猪」后面总带「切歌 / 下一首 / 暂停」，等它吐出来再开窗，
+ *     代价只是多等 100~200ms，而误唤醒是用户最痛的问题。 */
+const WAKE_ZHOU_RE = new RegExp('^(?:那个|嗯|啊|哎|来|我)?(?:[' + WAKE_XIAO + '][' + WAKE_ZHOU + ']|' +
+  '[' + WAKE_ZHOU + '][' + WAKE_ZHOU + '])(?![末期围到长边转年报五六日])')
+
+/**
+ * 文本里有没有两音节唤醒形态。
+ * @returns {{kind:'zhu'|'zhou', text:string}|null} zhu=猪族（直接唤醒），zhou=周族（要再验指令）
+ */
+function wakeShapeIn(text) {
+  const s = String(text || '').replace(/\s+/g, '')
+  if (!s) return null
+  if (WAKE_ZHU_RE.test(s)) return { kind: 'zhu', text: s }
+  if (WAKE_ZHOU_RE.test(s)) return { kind: 'zhou', text: s }
+  return null
+}
 
 /* v2.8.75：软件增益（AGC）。
- * 笔记本内置麦在 0.5~1m 外常常只有 RMS 0.01~0.03，KWS 与 Paraformer 都会明显变差。
+ * 笔记本内置麦在 0.5~1m 外常常只有 RMS 0.01~0.03，识别会明显变差。
  * 这里按「最近一段时间的最大音量」把信号抬到约 0.12 的目标电平，只在确实小的时候抬，
- * 抬升上限 ×6，慢速平滑（避免忽大忽小），并且抬完做硬限幅防破音。 */
+ * 抬升上限 ×12，慢速平滑（避免忽大忽小），并且抬完做硬限幅防破音。 */
 const AGC_TARGET = 0.12
 const AGC_MAX = 12
 // 抬升后峰值不许超过这个（留 5% 余量给后面的限幅）
 const AGC_PEAK_CEIL = 0.95
 const AGC_MIN_LEVEL = 0.008
 const AGC_DECAY = 0.99
-// 两次兜底识别之间至少隔 0.7 秒。原先是「空转就翻倍降温」，实测反而把真正的那一句饿死了
-// （噪声小段先吃掉配额，2 秒后的「猪」直接被跳过），所以改回固定间隔。
-const FB_MIN_GAP_MS = 600
-// v2.8.78：说完 250ms 就先试识别一次（ASR 只要 20ms），认出来了立刻执行，
-// 不必等满 450ms 的端点。认不出就照常在 450ms 收工，等于白捡 200ms。
-const SPECULATE_AT_MS = 250
 
 function assetsDir(app) {
   if (app && app.isPackaged) {
@@ -103,10 +137,20 @@ class VoiceEngine {
     this.speakerBuf = []
     this.speakerBufSamples = 0
     this.sherpa = null
-    this.kws = null
-    this.asr = null
-    this.kwsStream = null
-    this.kwsStreams = null
+    // v2.8.101：单模型流式（唤醒 + 指令共用同一条流）
+    this.rec = null
+    this.stream = null
+    this.streamText = ''
+    this.streamFed = 0
+    this.gateKeep = []
+    this.gateKeepSamples = 0
+    this.pending = null
+    this.pendingText = ''
+    this.cmdSilent = 0
+    this.cmdStable = 0
+    this.vadDone = null
+    this.zhouHintText = ''
+    this.gateHoldUntil = 0
     this.ready = false
     this.loading = null
     this.enabled = false
@@ -117,33 +161,14 @@ class VoiceEngine {
     this.cmdSamples = 0
     this.cmdTimer = null
     this.finishing = false
-    this.speculating = false
-    this.preDecoded = null
     this.vad = new VadTracker({ endSilenceMs: 450 })
     this.lastCommandAt = 0
-    // v2.8.73 整句识别兜底的状态
-    this.fbBuf = []            // 预卷（说「猪」之前的 0.3s，避免切掉声母）
-    this.fbBufSamples = 0
-    this.fbSeg = []
-    this.fbSpeechMs = 0
-    this.fbSilenceMs = 0
-    this.fbOn = false
-    this.fbDrop = false
-    this.fbBusy = false
-    this.fbSpeculated = false
-    this.fbGap = FB_MIN_GAP_MS
-    this.lastFallbackAt = 0
-    this.asrChain = Promise.resolve()
-    this.fbPeak = 0
+    this.fbWokeSeg = 0
     this.micStat = { sum: 0, n: 0, max: 0, at: 0 }
     // v2.8.74：唤醒瞬间的前 0.4 秒音频。指令窗从这里起算，避免从词中间开始截，
     // 真机日志里出现过「什么了好贝」这种把声母切掉后的乱码。
     this.preRoll = []
     this.preRollSamples = 0
-    // v2.8.97：唤醒复核用的环形缓冲（最近 1.2 秒），与 preRoll 分开——复核要更长的上下文
-    this.confirmBuf = []
-    this.confirmBufSamples = 0
-    this.waking = false
     // v2.8.75 软件增益
     this.gain = 1
     this.gainLevel = 0
@@ -170,10 +195,10 @@ class VoiceEngine {
    *  ③ 小模型结果再过本地上下文闸门，只对低置信动作做约束；
    *  ④ 点歌用本地曲库再查一遍，查得到就规整到库内标题，查不到就不执行。
    *
-   * v2.8.98：opts.afterWake —— 调用方已确认这句是「唤醒后的指令」（指令窗内 or
-   * 兜底刚刚在同句里验到唤醒词），此时给 strictHit 放宽句首残留 1→3 字。
-   * 真机实测窗内常出现「导朱侠一首」「小猪侠一首」，唤醒残渣占掉贴边余量后
-   * 旧规则整条拒识，表现为「喊了、也应了，但没执行」。
+   * v2.8.98：opts.afterWake —— 调用方已确认这句是「唤醒后的指令」（指令窗内），
+   * 此时给 strictHit 放宽句首残留 1→3 字。真机实测窗内常出现「导朱侠一首」
+   * 「小猪侠一首」，唤醒残渣占掉贴边余量后旧规则整条拒识，表现为「喊了、也应了、
+   * 但没执行」。
    */
   resolveIntent(text, opts = {}) {
     let intent = parseVoiceCommand(text, { strict: true, afterWake: !!opts.afterWake })
@@ -237,29 +262,22 @@ class VoiceEngine {
     else this.stop()
   }
 
-  scoreConfig() {
-    // 档位越高越灵敏：boost 固定在最优点、靠「阈值更低」换灵敏度。
-    //
-    // v2.8.71 实测（真机录音逐档回放，旧四词表含单字「猪」）：
-    //   boost ≤2.8 时阈值 0.02~0.3 都能命中单字「猪」；boost 到 3.2 全部哑火。
-    //
-    // v2.8.96：fan-noise 误唤醒后把阈值下限抬到 0.12（最高档）、3 档默认 0.24。
-    //
-    // v2.8.97：唤醒词表去掉单字「猪」，改为六条双字以上唤醒词
-    //（小猪小猪小猪 / 小猪小猪 / 小猪猪 / 猪猪猪 / 小猪 / 猪猪）。
-    // 词更多 → 单条路径分配到的搜索预算更少，boost 曲线重扫：
-    //   score=1.24 时 17/18（「猪猪」慢速漏），1.58 时 18/18，
-    //   1.92 时 17/18，2.26/2.60 时也开始漏——boost 过高反而压掉长词。
-    // 所以 boost 固定 1.58（实测最优），档位灵敏度全部交给阈值；
-    // maxActivePaths 抬到 8（默认 4 会在六词表上漏检 3 例）。
-    // 误唤醒面：10 段×12 秒白噪/风扇/音乐/敲击在本曲线下 0 次误唤醒。
+  /**
+   * v2.8.101：灵敏度只剩一个含义——唤醒能量门控的相对门限。
+   * 档位越高，越愿意把「比噪声底高一点」的声音送进模型（更容易喊应，也更容易被杂音勾醒）。
+   * 旧版这里是 KWS 的 boost/阈值曲线，随双模型链路一起作废。
+   * base = 噪声底 × (2.55 - 0.25×档位)：5 档 1.30、3 档 1.80、1 档 2.30。
+   */
+  wakeThreshold() {
     const level = Math.min(5, Math.max(1, Number(this.sensitivity) || 3))
-    return {
-      keywordsScore: 1.58,
-      keywordsThreshold: +(0.27 - level * 0.03).toFixed(3),
-      maxActivePaths: 8,
-      numTrailingBlanks: 1
-    }
+    const floor = this.vad.noiseFloor || 0.006
+    // v2.8.101b：**必须封顶**。噪声底在放歌/风扇下会顶到 floorMax=0.05，
+    // 「×1.3」就变成 0.065，比远场人声的 RMS（实测 0.02~0.06）还高 ——
+    // 门控会把真喊整段挡在模型外面（test/_probe/dbg-xzn.mjs 复现：
+    // thr=0.0650 而语音峰值只有 0.0596，喊「小猪下一首」全程不唤醒）。
+    // 封顶 0.025 后，人声一律进模型；噪声进不进模型由文本判定兜住（误唤醒实测 0/45）。
+    const thr = floor * (2.55 - level * 0.25)
+    return Math.min(0.025, Math.max(0.005, thr))
   }
 
   async ensureReady() {
@@ -270,43 +288,35 @@ class VoiceEngine {
         this.status('loading')
         // 原生 addon 只在实际启用时加载：不启用语音的用户零开销、零风险
         this.sherpa = require('sherpa-onnx-node')
-        const root = assetsDir(this.app)
-        const kwsDir = path.join(root, 'kws')
-        const asrDir = path.join(root, 'asr')
-        const kwsCfg = {
+        const dir = path.join(assetsDir(this.app), 'asr-stream')
+        /* v2.8.101：流式 transducer。
+         * modelingUnit=bpe + bpeVocab 指向模型自带的 bpe.model（SentencePiece 二进制）——
+         * 流式识别器接受二进制词表；离线 XASR 那条链路要求文本「token score」格式，
+         * 两者不同，别混用（2026-12-12 实测踩过）。
+         * 关闭端点检测（enableEndpoint:0）：收工时机由本地 VAD 决定，模型只负责吐字。 */
+        const cfg = {
           featConfig: { sampleRate: SAMPLE_RATE, featureDim: 80 },
           modelConfig: {
             transducer: {
-              encoder: path.join(kwsDir, 'encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx'),
-              decoder: path.join(kwsDir, 'decoder-epoch-12-avg-2-chunk-16-left-64.onnx'),
-              joiner: path.join(kwsDir, 'joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx')
+              encoder: path.join(dir, 'encoder.int8.onnx'),
+              decoder: path.join(dir, 'decoder.onnx'),
+              joiner: path.join(dir, 'joiner.int8.onnx')
             },
-            tokens: path.join(kwsDir, 'tokens.txt'),
-            numThreads: 1,
-            provider: 'cpu',
-            debug: 0
-          },
-          keywordsFile: path.join(kwsDir, 'keywords.txt'),
-          ...this.scoreConfig()
-        }
-        const asrCfg = {
-          featConfig: { sampleRate: SAMPLE_RATE, featureDim: 80 },
-          modelConfig: {
-            paraformer: { model: path.join(asrDir, 'model.int8.onnx') },
-            tokens: path.join(asrDir, 'tokens.txt'),
+            tokens: path.join(dir, 'tokens.txt'),
+            modelingUnit: 'bpe',
+            bpeVocab: path.join(dir, 'bpe.model'),
             numThreads: 2,
             provider: 'cpu',
             debug: 0
-          }
+          },
+          decodingMethod: 'greedy_search',
+          enableEndpoint: 0
         }
-        this.kws = new this.sherpa.KeywordSpotter(kwsCfg)
-        // v2.8.78 修复：这里原本只建一条流，多流错位要等第一次唤醒后才生效
-        //（rotateKws 才会建 KWS_STAGGERS 条）——首句唤醒等于白跑单流。
-        this.rotateKws()
-        this.asr = await this.sherpa.OfflineRecognizer.createAsync(asrCfg)
+        this.rec = new this.sherpa.OnlineRecognizer(cfg)
+        this.resetStream()
         this.error = null
         this.ready = true
-        this.log('[voice] 模型加载完成（KWS + Paraformer int8，纯离线）')
+        this.log('[voice] 模型加载完成（流式 Zipformer transducer int8，唤醒+指令单模型，纯离线）')
         if (this.speaker) this.speaker.ensureReady().catch(() => {})
         this.status('ready')
         return true
@@ -334,27 +344,20 @@ class VoiceEngine {
   stop() {
     this.enabled = false
     this.cancelCommand()
-    if (this.kws && this.kwsStreams) {
-      for (const st of this.kwsStreams) {
-        try { this.kws.reset(st) } catch { /* 模型未就绪时忽略 */ }
-      }
-    }
+    this.resetStream()
     this.status('off')
   }
 
   setWakeEnabled(on) {
     this.wakeEnabled = !!on
+    if (!this.wakeEnabled) this.resetStream()
     this.status(this.enabled ? 'ready' : 'off')
   }
 
   setSensitivity(level) {
+    // v2.8.101：灵敏度只影响能量门限，不必重建模型（旧版重建 KWS 要 300ms+）
     this.sensitivity = Math.min(5, Math.max(1, Number(level) || 3))
-    // 重建 spotter 才能换 boost/阈值；不重新加载 ASR。
-    this.kws = null
-    this.kwsStream = null
-    this.kwsStreams = null
-    this.ready = false
-    this.ensureReady()
+    this.status(this.enabled ? 'ready' : 'off')
   }
 
   /** 渲染层送来的 16kHz 单声道 PCM */
@@ -365,18 +368,7 @@ class VoiceEngine {
     samples = this.applyGain(samples)
     this.pushSpeakerBuf(samples)
     if (this.mode !== 'idle') {
-      this.cmdChunks.push(samples)
-      this.cmdSamples += samples.length
-      if (this.cmdSamples > MAX_BUFFER_SAMPLES) {
-        // 旧版这里减的是「新块」长度，环形缓冲对不上，顺手修正
-        const dropped = this.cmdChunks.shift()
-        this.cmdSamples -= dropped ? dropped.length : 0
-      }
-      // v2.8.71：说完就收工。不等整窗，指令延迟从 6~8 秒降到 ~1 秒
-      const verdict = this.vad.observeCommand(samples, sampleRate)
-      if (verdict === 'end' || verdict === 'timeout') this.finishCommand()
-      // v2.8.78：静默到 250ms 先偷跑一次识别，认得出就直接执行（省掉一半等待）
-      else if (this.vad.voiced && this.vad.silenceMs >= SPECULATE_AT_MS) this.trySpeculate()
+      this.feedCommand(samples, sampleRate)
       return
     }
     if (!this.wakeEnabled) return
@@ -384,37 +376,175 @@ class VoiceEngine {
     this.noteMic(idleRms)
     if (Date.now() - this.lastCommandAt < WAKE_LOCKOUT_MS) return
     this.pushPreRoll(samples)
-    this.pushConfirmBuf(samples)
-    // 复核未回来之前不再重复触发 KWS 分支（同一句会被多条错位流各报一次）
-    if (this.waking) return
-    let woke = false
-    try {
-      const lists = this.kwsStreams || (this.kwsStream ? [this.kwsStream] : [])
-      for (const st of lists) st.acceptWaveform({ sampleRate: Number(sampleRate) || SAMPLE_RATE, samples })
-      // 几条流都问一遍；谁先中算谁
-      for (const stream of lists) {
-        if (woke || !stream) break
-        let guard = 0
-        while (this.kws.isReady(stream) && guard++ < 32) {
-          this.kws.decode(stream)
-          const r = this.kws.getResult(stream)
-          if (r && r.keyword) { this.onWake(r.keyword).catch(() => {}); woke = true; break }
-        }
-      }
-      // v2.8.72：这里本来想做「每 20 秒静音处轮换流」，实测反而更差（白噪背景 4 轮只剩 1 轮命中，
-      // 不轮换是 2 轮）—— 轮换会切断正在说的词。所以定时轮换作废，只保留「唤醒命中 / 指令收工」两处换流。
-    } catch (err) {
-      this.log('[voice] KWS 解码失败: ' + ((err && err.message) || err))
-    }
-    // KWS 没醒的时候走整句识别兜底（醒了就由指令窗接管，别重复识别同一句）
-    if (!woke && this.mode === 'idle') this.trackFallback(samples, sampleRate, idleRms)
+    this.feedIdle(samples, sampleRate, idleRms)
   }
 
+  /* ---------------- v2.8.101 流式识别 ---------------- */
+
+  /** 换一条干净的流（命中唤醒 / 一条指令收工之后都要换，旧流带着上下文会漂） */
+  resetStream() {
+    this.streamText = ''
+    this.streamFed = 0
+    this.pending = null
+    this.zhouHintText = ''
+    if (!this.rec) { this.stream = null; return }
+    try {
+      this.stream = this.rec.createStream()
+    } catch (err) {
+      this.stream = null
+      this.log('[voice] 创建流失败: ' + ((err && err.message) || err))
+    }
+  }
+
+  /** 把一块音频推进流、解码到不再 ready，返回累计文本 */
+  pushStream(samples, sampleRate) {
+    if (!this.rec || !this.stream || !samples || !samples.length) return this.streamText
+    try {
+      this.stream.acceptWaveform({
+        sampleRate: Number(sampleRate) || SAMPLE_RATE,
+        samples
+      })
+      this.streamFed += samples.length
+      let guard = 0
+      while (this.rec.isReady(this.stream) && guard++ < 64) this.rec.decode(this.stream)
+      const r = this.rec.getResult(this.stream)
+      const t = (r && r.text) || ''
+      if (t) this.streamText = t
+      return this.streamText
+    } catch (err) {
+      this.log('[voice] 流式解码失败: ' + ((err && err.message) || err))
+      return this.streamText
+    }
+  }
+
+  /** 门控关着时保留最近 0.3 秒，等起音一起补喂，避免切掉声母 */
+  keepGate(samples) {
+    this.gateKeep.push(samples)
+    this.gateKeepSamples += samples.length
+    while (this.gateKeepSamples > GATE_KEEP_SAMPLES && this.gateKeep.length > 1) {
+      const d = this.gateKeep.shift()
+      this.gateKeepSamples -= d.length
+    }
+  }
+
+  flushGate() {
+    if (!this.gateKeep.length) return null
+    const out = this.mergeChunks(this.gateKeep)
+    this.gateKeep = []
+    this.gateKeepSamples = 0
+    return out
+  }
+
+  /** 空闲态：门控 → 喂流 → 检出两音节唤醒形态就开窗 */
+  feedIdle(samples, sampleRate, rms) {
+    const loud = rms >= this.wakeThreshold()
+    // v2.8.101b：**必须留 hangover（尾音）**。流式 transducer 要看到话音结束后的
+    // 一小段才能把最后一个字吐出来；纯数字静音的夹具话音一停 RMS 就归 0，门控立刻关门，
+    // 模型永远拿不到尾巴 → 全程一个字都不出（实测 5 个 TTS 正例全灭）。
+    // 真机有底噪，底噪本身就当尾巴喂进去了，所以只有夹具暴露这个问题。
+    const holding = Date.now() < this.gateHoldUntil
+    if (!loud && !holding) {
+      this.keepGate(samples)
+      // 静音里顺手把跑偏的流重置：文本攒太长（歌词幻觉）或解码累计够久就换一条
+      if (this.streamText && (this.streamText.length > IDLE_RESET_TEXT ||
+          this.streamFed > IDLE_RESET_SAMPLES)) {
+        this.resetStream()
+      }
+      return
+    }
+    if (loud) this.gateHoldUntil = Date.now() + GATE_HOLD_MS
+    const pre = this.flushGate()
+    if (pre) this.pushStream(pre, SAMPLE_RATE)
+    const text = this.pushStream(samples, sampleRate)
+    if (this.mode !== 'idle' || !text) return
+    const wake = wakeShapeIn(text)
+    if (!wake) {
+      // 放歌时门控常开，文本也会越攒越长（歌词幻觉）——趁这次没有唤醒形态就换流，
+      // 免得旧文本一直挂着，下一次真的喊它反而被判成「已经喊过」
+      if (text.length > IDLE_RESET_TEXT || this.streamFed > IDLE_RESET_SAMPLES) this.resetStream()
+      return
+    }
+    if (wake.kind === 'zhu') { this.onWake(text); return }
+    // 周族：等指令吐出来再开窗（见 WAKE_ZHOU_RE 注释）
+    if (text !== this.zhouHintText) {
+      this.zhouHintText = text
+      const probe = this.resolveIntent(text, { afterWake: true })
+      const okAction = probe.action && probe.action !== 'unknown' && probe.action !== 'empty'
+      // 逗号/句号紧跟唤醒词也算说完（「周周，下一首」的分段停顿）
+      const paused = /^[^，。、,.!？?]{0,5}[，。、,.!？?]/.test(text)
+      if (!okAction && !paused) return
+    } else return
+    this.onWake(text)
+  }
+
+  /**
+   * 指令态：喂流拿文本 → 认出可执行指令 → 静音够久就收工。
+   *
+   * v2.8.101b：收工判定全部改成**按采样数**（不再用 Date.now）。
+   * 旧版用墙钟，受喂音节奏、AGC 底噪与识别器吐字滞后三重干扰，
+   * 实测「小猪下一首」要 700~970ms 才执行（目标 400ms 以内）。按采样数算：
+   *   · cmdSilent：距离上一次「算说话」的采样数，≥ CMD_SETTLE_MS 就算说完；
+   *   · cmdStable：距离上一次文本变化，≥ DRAIN_MS 才算这句话吐完
+   *     （识别器要看到 ~0.3 秒尾巴才会给出最后一个字，实测 clip 补 0.3s 静音
+   *      才从「小朱下一」变「小朱下一首」）。
+   */
+  feedCommand(samples, sampleRate) {
+    this.cmdChunks.push(samples)
+    this.cmdSamples += samples.length
+    while (this.cmdSamples > MAX_BUFFER_SAMPLES && this.cmdChunks.length > 1) {
+      const dropped = this.cmdChunks.shift()
+      this.cmdSamples -= dropped ? dropped.length : 0
+    }
+    const n = samples.length || 0
+    const rms = VOICE_VAD.rms(samples)
+    // 「还在说话」只用 VAD 的指令窗门限（噪声底×2.2，底噪往下跟得很快）。
+    // 别叠绝对门或本窗峰值比例：AGC 会把底噪一起抬起来，那样每块都算说话，
+    // 收工永远等不到（实测 970ms 才好）。
+    if (rms >= this.vad.thresholdForCommand()) this.cmdSilent = 0
+    else this.cmdSilent += n
+    this.cmdStable += n
+    const verdict = this.vad.observeCommand(samples, sampleRate)
+    if (verdict === 'end' || verdict === 'timeout') this.vadDone = verdict
+    const text = this.pushStream(samples, sampleRate)
+    if (text && text !== this.pendingText) {
+      this.pendingText = text
+      this.cmdStable = 0
+      // 文本一直被识别器改写，每变一次重算：旧候选可能已经不成立
+      const intent = this.resolveIntent(text, { afterWake: true })
+      const strong = intent.how === 'exact' || intent.how === 'exact1' || intent.how === 'window'
+      const effective = strong && intent.action && intent.action !== 'unknown' && intent.action !== 'empty'
+      this.pending = effective ? { text, intent } : null
+    }
+    const settle = Math.round(CMD_SETTLE_MS * SAMPLE_RATE / 1000)
+    const drain = Math.round(DRAIN_MS * SAMPLE_RATE / 1000)
+    /* 已经认出可执行指令 + 静音够 150ms：立刻收工，**不再等排空**。
+     * 排空只用于「靠 VAD 判说完、但还没认出指令」那条路。理由是实测：
+     * 识别器要把最后一个字吐出来，得再吃约 0.5 秒尾巴（原始识别器逐块喂
+     * 「小猪下一首」到「小朱下一」已过话音 0.5s，到「小朱下一首」要到 0.7s）。
+     * 而「小朱下一」已经能解出 next，等下去只是白等 0.2~0.3 秒。 */
+    if (this.pending && this.cmdSilent >= settle) {
+      this.finishCommand(true)
+      return
+    }
+    if (this.vadDone === 'timeout') this.finishCommand()
+    else if (this.vadDone && this.cmdStable >= drain) this.finishCommand()
+  }
   /* ---------------- 软件增益（v2.8.75） ---------------- */
 
-  /** 按最近的最大音量把话抬到目标电平；只在偏小时抬，最多 ×6 */
+  /** 按最近的最大音量把话抬到目标电平；只在偏小时抬，最多 ×12 */
   applyGain(samples) {
-    const g = this.updateGain(samples)
+    let g = this.updateGain(samples)
+    if (g <= 1.001) return samples
+    // v2.8.101b：**按本块峰值再收一道**。AGC 在静音里会把增益一路顶到 ×12，
+    // 说话的第一个块如果直接用 ×12 会被削平（实测 ×0.3 / ×0.05 的 fixture 全部读成
+    // 「周周导周」这种垃圾文本）。这里用本块真实峰值算一个「不许削顶」的上限，
+    // 让首块就能落在安全区，而不必等 AGC 慢慢降下来。
+    let peak = 0
+    for (let i = 0; i < samples.length; i++) {
+      const a = samples[i] < 0 ? -samples[i] : samples[i]
+      if (a > peak) peak = a
+    }
+    if (peak > 1e-4) g = Math.min(g, AGC_PEAK_CEIL / peak)
     if (g <= 1.001) return samples
     const out = new Float32Array(samples.length)
     for (let i = 0; i < samples.length; i++) {
@@ -424,23 +554,29 @@ class VoiceEngine {
     return out
   }
 
+  /**
+   * v2.8.101b：增益目标改成按**最近峰值**算，不再按均值 RMS。
+   *
+   * 旧版用均值当电平基准，房间底噪 0.012 时 target 直接顶到 10 倍 —— 话音还没来，
+   * 增益先跑到 ×10，第一个字必然削平（实测 ×0.3/×0.05 的 TTS 正例全读成「周周导周」）。
+   * 「按最近的最大音量抬到 0.12」本来就是注释里写的意图，峰值才是那个「最大音量」：
+   * 安静房间 0.5 峰值的正常说话 → target 0.24 → 增益 1（不再平白放大噪声）；
+   * 远场小声 0.025 峰值 → target 4.8 → 抬到 0.12。抬完再由峰值守卫兜住不许接近满幅。
+   */
   updateGain(samples) {
-    let sum = 0
-    for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i]
-    const rms = Math.sqrt(sum / samples.length)
-    // 慢衰减地跟住「最近最大的那点音量」
-    this.gainLevel = Math.max(rms, this.gainLevel * AGC_DECAY)
-    const level = Math.max(this.gainLevel, AGC_MIN_LEVEL)
-    let target = Math.min(AGC_MAX, Math.max(1, AGC_TARGET / level))
-    // 真机上见过原始峰值只有 0.018 的麦（gain 已经顶满 6 还是听不清），
-    // 上限提到 12，但用「最近峰值」兜住，抬完不许接近满幅。
     let peak = 0
     for (let i = 0; i < samples.length; i++) {
       const a = samples[i] < 0 ? -samples[i] : samples[i]
       if (a > peak) peak = a
     }
+    // 峰值保持 + 慢衰减：跟着「最近最大声的那一下」，不跟着平均值
     this.gainPeak = Math.max(peak, (this.gainPeak || 0) * AGC_DECAY)
-    if (this.gainPeak > 0.001) target = Math.min(target, AGC_PEAK_CEIL / this.gainPeak)
+    if (this.gainPeak < 1e-4) return this.gain
+    const level = Math.max(this.gainPeak, AGC_MIN_LEVEL)
+    let target = Math.min(AGC_MAX, Math.max(1, AGC_TARGET / level))
+    // 峰值守卫：抬完不许接近满幅（AGC_PEAK_CEIL 留 5% 余量给硬限幅）
+    target = Math.min(target, AGC_PEAK_CEIL / this.gainPeak)
+    if (target < 1) target = 1
     // 平滑：升得快一点（约 4 块到位），降得慢（避免背景一响就掉增益）
     const k = target > this.gain ? 0.25 : 0.05
     this.gain += (target - this.gain) * k
@@ -452,10 +588,10 @@ class VoiceEngine {
   /* ---------------- 唤醒前预卷（v2.8.74） ---------------- */
 
   /**
-   * v2.8.92：缓冲从 1.5s 缩到 1.0s。KWS 命中时缓冲里唤醒词只占尾部 ~0.2-0.3s，
+   * v2.8.92：缓冲从 1.5s 缩到 1.0s。唤醒时缓冲里唤醒词只占尾部 ~0.2-0.3s，
    * 1.5s 意味着 80% 是背景（音乐/环境），CAMPPlus 的 embedding 被背景严重稀释
    * ——这是 v2.8.91 真机本人分数掉到 0.09~0.45 的主因之一。1.0s 仍覆盖
-   * 最大错位流（360ms）+ 唤醒词全长，人声占比明显提高。
+   * 唤醒词全长，人声占比明显提高。
    */
   pushSpeakerBuf(samples) {
     if (!samples || !samples.length) return
@@ -477,16 +613,6 @@ class VoiceEngine {
     }
   }
 
-  /** v2.8.97：唤醒复核环形缓冲（最近 1.2 秒，KWS 命中瞬间直接取它送 ASR） */
-  pushConfirmBuf(samples) {
-    this.confirmBuf.push(samples)
-    this.confirmBufSamples += samples.length
-    while (this.confirmBufSamples > CONFIRM_WINDOW_SAMPLES && this.confirmBuf.length > 1) {
-      const d = this.confirmBuf.shift()
-      this.confirmBufSamples -= d.length
-    }
-  }
-
   /* ---------------- 麦克风电平体检（v2.8.74，只写日志不改行为） ---------------- */
 
   noteMic(rms) {
@@ -499,215 +625,23 @@ class VoiceEngine {
     const avg = st.sum / Math.max(1, st.n)
     this.log('[voice] mic avg=' + avg.toFixed(4) + ' peak=' + st.max.toFixed(4) +
       ' gain=' + this.gain.toFixed(2) +
-      ' floor=' + this.vad.noiseFloor.toFixed(4) + ' thr=' + this.vad.threshold().toFixed(4) +
+      ' floor=' + this.vad.noiseFloor.toFixed(4) + ' thr=' + this.wakeThreshold().toFixed(4) +
       ' mode=' + this.mode)
     st.sum = 0; st.n = 0; st.max = 0; st.at = Date.now()
   }
 
-  /* ---------------- v2.8.73：整句识别兜底 ---------------- */
-
-  resetFallback() {
-    this.fbBuf = []
-    this.fbBufSamples = 0
-    this.fbSeg = []
-    this.fbSpeechMs = 0
-    this.fbSilenceMs = 0
-    this.fbOn = false
-    this.fbDrop = false
-    this.fbSpeculated = false
-  }
-
-  /** 空闲期切句：说一段就攒一段，静默 650ms 收句后交给 ASR 看有没有喊它 */
-  trackFallback(samples, sampleRate, rms) {
-    if (!this.asr || !this.wakeEnabled) return
-    const dt = samples.length / (Number(sampleRate) || SAMPLE_RATE) * 1000
-    // 预卷：始终保留最近 0.3 秒，切句时一起带上，免得把「猪」的声母切掉
-    this.fbBuf.push(samples)
-    this.fbBufSamples += samples.length
-    while (this.fbBufSamples > FB_PREROLL_SAMPLES && this.fbBuf.length > 1) {
-      const d = this.fbBuf.shift()
-      this.fbBufSamples -= d.length
-    }
-    if (rms > (this.fbPeak || 0)) this.fbPeak = rms
-
-    // v2.8.74：阈值放宽到「噪声底 ×1.6」，太严会把小声说话的段整个跳过
-    const thr = Math.max(0.006, this.vad.noiseFloor * 1.25)
-    if (rms >= thr) {
-      if (!this.fbOn) {
-        this.fbOn = true
-        this.fbSeg = this.fbBuf.slice()
-        this.fbSpeechMs = dt
-        this.fbSilenceMs = 0
-        this.fbDrop = false
-        this.fbPeak = rms
-        this.fbSegStartAt = Date.now()
-        return
-      }
-      this.fbSeg.push(samples)
-      this.fbSpeechMs += dt
-      this.fbSilenceMs = 0
-      // 太长（放歌 / 一直在说）：不再等静音，直接拿前 2.8 秒去识别，别整段丢掉
-      if (this.fbSpeechMs > FB_MAX_SPEECH_MS && !this.fbDrop) {
-        this.fbDrop = true
-        this.fireFallback(this.fbSeg, this.fbSpeechMs, this.fbPeak)
-      }
-      return
-    }
-
-    if (!this.fbOn) return
-    this.fbSeg.push(samples)
-    this.fbSilenceMs += dt
-    // v2.8.78：静默到 250ms 先偷跑一次整句识别，认得出「猪+指令」就立刻执行，
-    // 不必等 400ms 收句（兜底路径本来就是最稳的一条，把它的延迟也压下来）
-    if (this.fbSilenceMs >= SPECULATE_AT_MS && !this.fbSpeculated && !this.fbDrop) {
-      this.fbSpeculated = true
-      this.tryFallbackWake(this.fbSeg.slice(), this.fbSpeechMs, true, this.fbSegStartAt || 0)
-    }
-    if (this.fbSilenceMs < FB_END_SILENCE_MS) return
-
-    const seg = this.fbSeg
-    const speechMs = this.fbSpeechMs
-    const peak = this.fbPeak || 0
-    const dropped = this.fbDrop
-    const segStartAt = this.fbSegStartAt || 0
-    this.resetFallback()
-    if (!dropped) this.fireFallback(seg, speechMs, peak, segStartAt)
-  }
-
-  /** 一段话收口：先过闸门，再交给 ASR 判断有没有喊它 */
-  fireFallback(seg, speechMs, peak, segStartAt = 0) {
-    this.log('[voice] seg ' + (speechMs / 1000).toFixed(2) + 's peak=' + (peak || 0).toFixed(3))
-    if (speechMs < FB_MIN_SPEECH_MS) return
-    if (Date.now() - this.lastCommandAt < 600) return
-    // 同一段里的偷跑不该被「两次兜底间隔」挡住（否则收句时永远开不了窗）
-    const sameSeg = this.lastFallbackAt >= (this.fbSegStartAt || 0)
-    if (!sameSeg && Date.now() - this.lastFallbackAt < this.fbGap) return
-    // 偷跑的那次 ASR 还没回来就别硬塞（会因 fbBusy 被丢掉），等它一会儿再来
-    if (this.fbBusy) {
-      setTimeout(() => {
-        if (this.mode === 'idle' && !this.fbBusy) this.tryFallbackWake(seg, speechMs, false, segStartAt)
-      }, 150)
-      return
-    }
-    this.tryFallbackWake(seg, speechMs, false, segStartAt)
-  }
-
-  /** KWS 漏了就用整句识别再看一眼：句子里喊了它才算，没喊就静默丢掉 */
-  async tryFallbackWake(chunks, speechMs = 0, early = false, segStartAt = 0) {
-    if (this.fbBusy || this.mode !== 'idle' || !this.ready || !this.asr) return
-    // v2.8.98：KWS 正在做 ASR 复核（waking=true）时兜底不要再抢一遍。
-    // 实测量到同一句会报两次唤醒（KWS 命中 + 兜底「珠猪」），唤醒数 4 > 指令数 3：
-    // 复核还在 await，兜底已经把窗开了并 emit，随后复核通过又 emit 一遍。
-    // 挂件会闪两次、voice-log 记账也对不上；复核是主路径，这里让路并稍后重试。
-    if (this.waking) {
-      if (!early) {
-        setTimeout(() => {
-          if (this.mode === 'idle' && !this.fbBusy && !this.waking) {
-            this.tryFallbackWake(chunks, speechMs, false, segStartAt)
-          }
-        }, 150)
-      }
-      return
-    }
-    this.fbBusy = true
-    this.lastFallbackAt = Date.now()
-    try {
-      const merged = this.mergeChunks(chunks)
-      const text = await this.decodeSamples(merged)
-      if (!text) return
-      if (this.mode !== 'idle') return // 这期间 KWS 已经醒了，交给指令窗
-      // v2.8.99：兜底路径的唤醒判定放宽到「整句前 4 字内出现两音节唤醒形态」。
-      // KWS 哑火时送进来的是整句识别结果，口语前缀会把唤醒词推到第二字往后
-      // （实测「我猪猪早猪下一首」「吃完了猪猪切哥」），句首判定会 miss → 喊了没反应。
-      // 口径没变：仍然要求 小猪 / 猪猪 两个音节，单说一个「猪」照样不认。
-      const hitStrict = hasWakeWord(text)
-      const hitAny = hitStrict || hasWakeIn(text)
-      const loose = speechMs > 0 && speechMs <= 1000 && hasWakeLoose(text)
-      if (!hitAny && !loose) {
-        this.log('[voice] fb miss "' + text + '"')
-        return
-      }
-      this.log('[voice] fb hit "' + text + '"')
-      this.fbGap = FB_MIN_GAP_MS
-      let intent = this.resolveIntent(text, { afterWake: hitAny })
-      // v2.8.91：小模型兜底只允许在指令窗里救命令。空闲兜底路径上正常话被
-      // 小模型误分类会**直接执行**（实测「逐步推进」被判成 seek），一律降级为
-      // unknown，走下面的开窗/丢弃判定。
-      if (intent.how === 'model') {
-        intent = Object.assign({}, intent, { action: 'unknown', modelDowngraded: true })
-      }
-      // v2.8.95：loose 唤醒（非句首唤醒词的家族字命中，如「煮下一首」「住手」）
-      // 只允许开窗等下一句，一律不得直接执行——loose 本身就是低置信信号。
-      // v2.8.95b：「主静音」这条实测正样例救回——mute 类指令无副作用（主诉里
-      // 本人喊不应是更痛的问题），且 strict 解析里静音必须整词命中，误伤面小。
-      const looseOnly = !hitAny && loose
-      if (looseOnly && intent.action !== 'empty' && intent.action !== 'unknown' &&
-          intent.action !== 'mute' && intent.action !== 'unmute') {
-        intent = Object.assign({}, intent, { action: 'unknown', looseOnlyDowngraded: true })
-      }
-      this.log('[voice] fallback(' + text + ') → ' + intent.action)
-      const effective = intent.action !== 'empty' && intent.action !== 'unknown'
-      // v2.8.97：唤醒判定收紧到「至少两个字」——单说一个字不再开窗。
-      // 旧版这里 bare 分支专门放行「整句只剩一个字」的兜底唤醒（喊一声「猪」被 ASR 写歪），
-      // 现在与用户口径冲突（必须有 小猪 / 猪猪 这种才算召唤），整条分支删掉。
-      if (!effective) {
-        if (!hitAny) {
-          this.log('[voice] fb ambiguous "' + text + '" → 静默丢弃')
-          return
-        }
-        if (early) return // 偷跑阶段先不弹窗，等正常收句再说
-        if (!(await this.ownerOk(merged))) return
-        // v2.8.98：await 期间 KWS 可能已经命中并进了复核（waking=true），
-        // 复核通过会自己开窗 —— 这里再报一次就是同一句两次唤醒（实测唤醒 4 > 指令 3）。
-        if (this.waking || this.mode !== 'idle') return
-        if (!this.reportWake(segStartAt, text)) return
-        this.beginCommand('wake')
-        return
-      }
-      // v2.8.92：直接执行前过执行闸门（0.25 档，挡纯背景 0.09~0.2，放行本人 0.2+）。
-      // 唤醒本身已 shadow 放行（见 ownerOk），拦截集中在这一道。
-      // v2.8.95：灰区分级 + 误判流水落盘。
-      const gate = await this.judgeGate(merged, intent)
-      this.logDecision({
-        mode: 'fallback', raw: text, action: intent.action, how: intent.how,
-        speaker: gate.score, gate: gate.pass ? (gate.grey ? 'grey-pass' : 'pass') : 'reject'
-      })
-      if (!gate.pass) {
-        this.log('[voice] fallback 指令被声纹闸门拒 score=' +
-          (gate.score == null ? 'n/a' : gate.score.toFixed(4)) +
-          (gate.grey ? ' (灰区·低置信证据)' : '') + ' text=' + JSON.stringify(text))
-        return
-      }
-      if (early) this.resetFallback() // 偷跑命中：这一段已经用掉了，别再收一次
-      // v2.8.98：judgeGate 也是 await，期间 KWS 命中会自己开窗执行同一条指令。
-      // 这里再执行一遍 = 同一句话切两次歌；已被指令窗接管就交出去。
-      if (this.waking || this.mode !== 'idle') return
-      // v2.8.92 审查 P2-3：reportWake 是这一段唯一的去重开关，返回值必须看。
-      // 偷跑分支已经 emit 过时，150ms 重试/收句走到这里不能再执行第二遍指令。
-      if (!this.reportWake(segStartAt)) return
-      this.emit('voice:recognized', { text, intent, source: 'asr' })
-    } catch (err) {
-      this.log('[voice] fallback 识别失败: ' + ((err && err.message) || err))
-    } finally {
-      this.fbBusy = false
-    }
-  }
-
   /**
-   * v2.8.92：唤醒声纹 shadow（v2.8.91 的 ownerOk 从拦截改为只记日志）。
-   * 真机实测本人分数 0.09~0.45，单档案（安静口令）+ 单阈值在远场/放歌场景
-   * 区分度不够，硬拦=本人喊不应。开窗本身无副作用，这里恒放行、日志攒数据。
+   * v2.8.92：唤醒声纹 shadow（只记日志，恒放行）。
+   * 真机实测本人唤醒点分数 0.09~0.21，非本人 TTS 0.08~0.14，两组完全重叠；
+   * 同一人两段真机唤醒音频 cosine 只有 0.15（TTS 长音频对照 0.70~0.95，模型本身正常）
+   * —— 唤醒点只有 0.4~1.0s 远场音频且被风扇噪声主导，任何阈值都分不开。
+   * 声纹只保留在指令执行闸门（那一点音频更长、人声占比高，实测成功指令 0.48/0.52）。
    */
   async ownerOk(merged) {
-    // v2.8.100：回退为纯 shadow（只记日志，恒放行）。
-    // 与 onWake 同一实测依据：唤醒点这段 0.4~1.0s 远场音频里声纹无可分性
-    // （本人 0.1317 vs 非本人 0.1085，完全重叠）。fallback 路径用的音频更短，
-    // 不可能比 onWake 可靠——它当闸门只会把本人真喊也挡掉。
-    // 拦截统一交给指令执行闸门（judgeGate，那一点音频长、人声占比高）。
     if (!this.speaker || !this.speaker.hasProfile()) return true
     try {
       const sc = await this.speaker.score(merged, SAMPLE_RATE)
-      this.log('[voice] fb 开窗 speaker score=' + (sc == null ? 'n/a' : sc.toFixed(4)) +
+      this.log('[voice] wake speaker score=' + (sc == null ? 'n/a' : sc.toFixed(4)) +
         ' → 放行（shadow）')
     } catch { /* 声纹失败放行 */ }
     return true
@@ -720,10 +654,8 @@ class VoiceEngine {
   }
 
   /**
-   * v2.8.92：执行闸门分数（fallback 直接执行与指令窗共用）。
-   * null=无档案/不可用（放行）。拦截线 = threshold - SPK_GATE_DELTA = 0.25：
-   * 真机数据里纯背景/音乐落在 0.09~0.2 一档，本人 0.2 以上——0.25 能挡住
-   * 明显不是人声的，同时放行本人大部分指令句（指令句比唤醒瞬间人声占比高）。
+   * v2.8.92：执行闸门分数（指令窗共用）。
+   * null=无档案/不可用（放行）。拦截线 = threshold - SPK_GATE_DELTA = 0.25。
    * v2.8.95：灰区分级——score 落在 [拦截线, 拦截线+SPK_GREY_BAND) 灰区时，
    * 只放行「同音归一后的精确命中」（how=exact/exact1）；window/model 等低置信
    * 证据必须 score 高于灰区上沿才放行。返回 { pass, grey, score }。
@@ -745,8 +677,7 @@ class VoiceEngine {
 
   /**
    * v2.8.95：本地误判流水（userData/voice-log.jsonl，不联网不随包分发）。
-   * 每条指令识别结果落一行：raw / intent / how / speaker score / mode / 时间。
-   * 与待办「观察 score 分布再校准」配套：攒两周真实分布后重新定 SPK_GATE_DELTA。
+   * 每条识别结果落一行：raw / intent / how / speaker score / mode / 时间。
    */
   logDecision(entry) {
     try {
@@ -756,7 +687,7 @@ class VoiceEngine {
       if (!dir) return
       const line = JSON.stringify(Object.assign({ ts: new Date().toISOString() }, entry)) + '\n'
       fs.appendFileSync(path.join(dir, 'voice-log.jsonl'), line)
-      // 超过 2000 行滚动清旧（只留最近 1000 行），防无限膨胀
+      // 超过 512KB 滚动清旧（只留最近 1000 行），防无限膨胀
       const file = path.join(dir, 'voice-log.jsonl')
       const st = fs.statSync(file)
       if (st.size > 512 * 1024) {
@@ -766,8 +697,7 @@ class VoiceEngine {
     } catch { /* 日志失败不影响主流程 */ }
   }
 
-  /** 同一段里偷跑已经报过一次唤醒，收句时别再报第二遍。
-   * v2.8.97：keyword 带出真实命中的唤醒词（小猪/猪猪…），日志与挂件提示不再一律写「猪」。 */
+  /** keyword 带出真实命中的唤醒词（小猪/猪猪…），日志与挂件提示不再一律写「猪」 */
   reportWake(segStartAt, text) {
     if (!!segStartAt && this.fbWokeSeg === segStartAt) return false
     this.fbWokeSeg = segStartAt
@@ -809,120 +739,56 @@ class VoiceEngine {
     return r.samples
   }
 
-  /** 串行跑 ASR：兜底与指令窗共用同一条识别器，别并发 */
-  decodeSamples(samples) {
-    const run = this.asrChain.then(async () => {
-      if (!this.asr) return ''
-      const stream = this.asr.createStream()
-      stream.acceptWaveform({ sampleRate: SAMPLE_RATE, samples })
-      const result = this.asr.decodeAsync
-        ? await this.asr.decodeAsync(stream)
-        : (this.asr.decode(stream), this.asr.getResult(stream))
-      return (result && result.text) || ''
-    })
-    this.asrChain = run.then(() => {}, () => {})
-    return run
-  }
-
-  /** 换一条干净的 KWS 流（旧流跑久了会漏检，见 onWake 注释里的实测） */
-  rotateKws() {
-    if (!this.kws) return
-    try {
-      // 每条流先垫自己的错位量（第一条是 0），等于把分帧整体后移，错开取签
-      const streams = []
-      for (const stagger of KWS_STAGGERS) {
-        const st = this.kws.createStream()
-        if (stagger) st.acceptWaveform({ sampleRate: SAMPLE_RATE, samples: new Float32Array(stagger) })
-        streams.push(st)
-      }
-      this.kwsStreams = streams
-      this.kwsStream = streams[0]
-    } catch { /* 模型刚重建时忽略 */ }
-  }
-
-  async onWake(keyword) {
-    // v2.8.97：KWS 命中先过 ASR 复核——单说一声「猪」被小模型幻觉成「小猪」是最主要的
-    // 误唤醒来源（实测 2/10），复核只看「命中瞬间最近 1.2 秒」这一点音频，
-    // 认出句首是 小猪/猪猪 才继续；认不出就静默丢掉并放开 KWS。
-    if (this.waking) return
-    this.waking = true
-    let confirmed = false
-    let confirmText = ''
-    try {
-      const win = this.mergeChunks(this.confirmBuf)
-      if (win && win.length >= SAMPLE_RATE * 0.4 && this.asr) {
-        confirmText = await this.decodeSamples(win)
-        confirmed = !!confirmText && hasWakeIn(confirmText)
-      } else {
-        // ASR 没就绪（模型还在加载）：不因复核缺失而喊不应，直接放行
-        confirmed = true
-      }
-    } catch {
-      confirmed = true
-    }
-    // v2.8.100：复核从「闸门」降级为「只记日志」。
-    // 2026-12-12 真机日志实测（voice-log.jsonl 108 条 wake-blocked + 7 条 wake-reject）：
-    //   复核把**用户真实喊的「小猪/猪猪」**判成「没没有/出租/这种/蜘蛛」，7/7 全灭；
-    //   根因是复核只截「命中瞬间最近 1.2s」，缺左上下文 + 远场噪声，Paraformer 必然吐碎片。
-    // KWS 词表已收敛为两音节（单字「猪」不在表内），复核的原始价值（挡单音幻觉）已由
-    // 词表本身承担；再拿它当硬闸门只会把真喊全歼。故：认不出也放行，只落盘观察。
-    if (!confirmed) {
-      this.logDecision({ mode: 'wake', raw: keyword, action: 'wake-unconfirmed',
-        how: 'asr-confirm', speaker: null, gate: 'pass', confirm: confirmText })
-      this.log('[voice] wake 复核未通过（放行观察） kws=' + JSON.stringify(keyword) +
-        ' asr=' + JSON.stringify(confirmText))
-    } else if (confirmText) {
-      this.log('[voice] wake 复核通过 asr=' + JSON.stringify(confirmText))
-    }
-    // v2.8.100：唤醒点声纹从「低分硬拦」回退为纯 shadow（只记日志，恒放行）。
-    // 实测依据（2026-12-12，test/_probe/spk-selfsim.mjs + spk-sep.mjs）：
-    //   同一人两段真机录音 cosine 仅 0.15（TTS 长音频对照 0.70~0.95，模型本身正常）；
-    //   唤醒点本人 score 0.0911~0.2147（均值 0.1317），非本人 TTS 0.0777~0.1447（均值 0.1085）
-    //   —— 两组分布完全重叠，拦截线 0.25 把本人 100% 拦死，零区分度。
-    // 唤醒点只有 0.4~1.0s 远场音频且以风扇噪声为主，embedding 被噪声主导，任何阈值都分不开。
-    // 声纹只保留在指令执行闸门（那一点音频更长、人声占比高，实测成功指令 0.481/0.517）。
-    // v2.8.100：评分不参与判定，就不许它占用唤醒时延。CAMPPlus 一次推理约 200ms，
-    // 同步 await 会把「说完→开窗」从 170ms 拖到 410ms（voice-latency 实测）。
-    // 改成后台记账：开窗立刻走，分数回来再落盘。
+  /**
+   * v2.8.101：唤醒命中。
+   * 文本里已经出现两音节唤醒形态 —— 不再有 KWS 幻觉复核，也不再拿声纹拦住本人
+   * （旧版这两道闸门把真机 120 条日志里的 115 条真喊全丢了）。
+   * 同一个流继续用：紧接着说的指令就落在 streamText 里，由 feedCommand 判。
+   */
+  onWake(text) {
+    if (this.mode !== 'idle') return
+    let keyword = ''
+    try { keyword = wakeWordOf(text) || '' } catch { keyword = '' }
+    this.log('[voice] wake "' + String(text || '') + '" keyword=' + JSON.stringify(keyword))
+    this.logDecision({ mode: 'wake', raw: text, action: 'wake', how: 'asr', keyword: keyword,
+      speaker: null, gate: 'pass' })
+    // 声纹只记账不参与判定，也不能占唤醒时延（CAMPPlus 一次约 200ms）
     if (this.speaker && this.speaker.hasProfile()) {
       try {
         const merged = this.mergeChunks(this.speakerBuf)
         Promise.resolve()
           .then(() => this.speaker.score(merged, SAMPLE_RATE))
           .then((sc) => {
-            this.logDecision({ mode: 'wake', raw: keyword, action: 'wake-shadow',
-              how: 'kws', speaker: sc, gate: 'pass' })
             this.log('[voice] wake speaker score=' + (sc == null ? 'n/a' : sc.toFixed(4)) +
               ' → 开窗（shadow）')
           })
           .catch(() => { /* 声纹失败不影响开窗 */ })
       } catch { /* 同步异常也不影响开窗 */ }
     }
-    // v2.8.71：唤醒命中后必须换一条**新的** KWS 流。
-    // 同一条流命中过一次之后，后续整段音频全部漏检；只有 createStream() 换新流才 4/4 全中。
-    this.rotateKws()
-    this.waking = false
-    this.beginCommand('wake')
-    this.emit('voice:wake', { keyword })
+    this.beginCommand('wake', CMD_WINDOW_MS, { keepStream: true })
+    this.emit('voice:wake', { keyword: keyword || '小猪', source: 'asr' })
   }
 
-  beginCommand(mode, ms = CMD_WINDOW_MS) {
-    this.cancelCommand()
-    this.mode = mode
-    // 带上唤醒瞬间的前 0.4 秒：宁可多一段「猪」，也别从词中间开始截
+  /**
+   * 开指令窗。keepStream=true 表示沿用当前流（唤醒与指令在同一句里，文本已经攒着前半句）；
+   * 点挂件是独立一句，必须换新流。
+   */
+  beginCommand(mode, ms = CMD_WINDOW_MS, opts = {}) {
+    if (this.cmdTimer) { clearTimeout(this.cmdTimer); this.cmdTimer = null }
+    // 带上唤醒瞬间的前 0.4 秒：宁可多一段「猪」，也别从词中间开始截（声纹闸门要这段）
     this.cmdChunks = this.preRoll.slice()
     this.cmdSamples = this.preRollSamples
-    // v2.8.97：复核缓冲只服务「唤醒那一刻」，进指令窗就清空，免得下一条指令的
-    // 复核拿到上一句的旧音频（否则「下一首」之后的野音频会被当成唤醒证据）
-    this.confirmBuf = []
-    this.confirmBufSamples = 0
+    this.pending = null
+    this.pendingText = ''
+    this.cmdSilent = 0
+    this.cmdStable = 0
+    this.vadDone = null
     this.finishing = false
-    this.speculating = false
-    this.preDecoded = null
     this.vad.reset()
-    this.resetFallback()
+    if (!opts.keepStream) this.resetStream()
+    this.mode = mode
     this.status('listening', { source: mode })
-    // 整窗只是兜底：正常情况下 VAD 会在 700ms 静默后先收工
+    // 整窗只是兜底：正常情况下文本一命中就等 150ms 静音收工
     this.cmdTimer = setTimeout(() => this.finishCommand(), ms)
   }
 
@@ -942,92 +808,63 @@ class VoiceEngine {
     this.cmdChunks = []
     this.cmdSamples = 0
     this.finishing = false
-    this.speculating = false
-    this.preDecoded = null
+    this.pending = null
+    this.pendingText = ''
+    this.cmdSilent = 0
+    this.cmdStable = 0
+    this.vadDone = null
     if (this.vad) this.vad.reset()
     if (this.mode !== 'idle') {
       this.mode = 'idle'
       this.lastCommandAt = Date.now()
+      this.resetStream()
       this.status('ready')
     }
   }
 
   /**
-   * 试识别：静默 250ms 时先把当前缓冲丢给 ASR，只认「精确命中」的指令（不含模糊/滑窗），
-   * 命中就直接收工执行；没命中什么都不做，等 450ms 的正常收工。
+   * 收工：用当前流已经吐出的文本判指令（不必再跑一遍识别），过声纹闸门后执行。
    */
-  async trySpeculate() {
-    if (this.speculating || this.finishing || this.mode === 'idle') return
-    if (this.cmdSamples < SAMPLE_RATE * 0.25) return
-    this.speculating = true
-    const mode = this.mode
-    try {
-      const merged = this.applyGate(this.mergeChunks(this.cmdChunks))
-      const text = await this.decodeSamples(merged)
-      if (!text || this.mode === 'idle' || this.mode !== mode) return
-      // v2.8.98：指令窗内的话语本来就是「唤醒之后说的话」，给贴边判定放宽唤醒残渣
-      const intent = this.resolveIntent(text, { afterWake: true })
-      // v2.8.100：window 命中也要能提前收工。
-      // 窗内音频开头带着唤醒词残渣（「小猪下一首」常被整成「松下一首」/「宝珠下一首」），
-      // strictHit 对 afterWake 的 window 分支已经收紧到「dist===0 且 rightSlack===0 且 len>=3」，
-      // 与 exact 同强度；旧版只认 exact，导致这种真机最常见形态的偷跑白跑，
-      // 只能干等 VAD 静默 512ms（实测说完 413ms 才执行，差 13ms 就红）。
-      const exact = intent.how === 'exact' || intent.how === 'exact1' || intent.how === 'window'
-      if (!exact) return
-      if (!intent.action || intent.action === 'unknown' || intent.action === 'empty') return
-      this.preDecoded = { text, intent }
-      this.log('[voice] 提前命中 "' + text + '" → ' + intent.action)
-      this.finishCommand(true)
-    } catch { /* 试识别失败就当没发生，走正常收工 */ }
-    finally { this.speculating = false }
-  }
-
-  async finishCommand(fromSpeculate = false) {
-    // VAD 收工与兜底定时器、以及 cancelCommand 都可能撞在一起：
-    // 旧版这里不清 clearTimeout，端点提前收工后定时器还会再跑一次，白白多发一条「没听清」。
+  async finishCommand(fromPending = false) {
+    // VAD 收工与定时器、以及 cancelCommand 都可能撞在一起
     if (this.finishing) return
     this.finishing = true
     if (this.cmdTimer) { clearTimeout(this.cmdTimer); this.cmdTimer = null }
     const mode = this.mode
     const chunks = this.cmdChunks
     const samples = this.cmdSamples
-    const pre = this.preDecoded
-    this.preDecoded = null
+    const text = this.streamText
+    const pend = this.pending
     this.mode = 'idle'
     this.cmdChunks = []
     this.cmdSamples = 0
-    this.vad.reset()
+    this.pending = null
+    this.pendingText = ''
+    this.cmdSilent = 0
+    this.cmdStable = 0
+    this.vadDone = null
+    if (this.vad) this.vad.reset()
     this.lastCommandAt = Date.now()
 
-    if (!this.ready || !this.asr || samples < SAMPLE_RATE * 0.3) {
+    if (!this.ready || samples < SAMPLE_RATE * 0.2 || !text) {
+      this.resetStream()
       this.finishing = false
-    this.speculating = false
-    this.preDecoded = null
-      this.emit('voice:recognized', { text: '', intent: { action: 'empty' }, source: mode })
+      this.emit('voice:recognized', { text: text || '', intent: { action: 'empty' }, source: mode })
       this.status('ready')
       return
     }
     try {
-      // 试识别已经出结果时直接用，不必再跑一遍 ASR
-      let text = pre ? pre.text : ''
-      let merged = null
-      if (!pre) {
-        // 走串行队列：兜底与指令窗共用同一个识别器；识别前先过噪声闸门
-        merged = this.applyGate(this.mergeChunks(chunks))
-        text = await this.decodeSamples(merged)
-      }
-      const intent = pre ? pre.intent : this.resolveIntent(text, { afterWake: true })
-      this.log('[voice] ' + mode + ' → ' + JSON.stringify(text))
-      // v2.8.91：指令窗执行闸门。误唤醒（噪声/歌词 KWS 误中）后开窗，
-      // 窗内的环境音/别人说话被识别成「下一首/暂停」会直接执行——用户主诉的
-      // 「没人喊猪、后续指令也误判」就是这条链。有效意图在执行前必须再过一次
-      // 声纹闸门：非本人/纯背景音不执行也不提示。
-      // v2.8.92：拦截线放宽到 threshold-0.35=0.25（本人真实链路 0.2~0.45，
-      // 纯背景 0.09~0.2，见 SPK_GATE_DELTA 注释）；唤醒声纹已 shadow，这是唯一的声纹拦截。
-      if (this.speaker && this.speaker.hasProfile() &&
-          intent.action !== 'empty' && intent.action !== 'unknown' && intent.action !== 'error') {
-        // v2.8.95：judgeGate 统一分级（拦截线 0.25 + 灰区只放 exact）+ 误判流水落盘
-        const gate = await this.judgeGate(merged || this.mergeChunks(chunks), intent)
+      // 文本是识别器持续改写的结果，用收工这一刻的最终态判；
+      // 命中候选若与最终文本一致就直接用，省一次解析
+      const intent = (pend && pend.text === text) ? pend.intent : this.resolveIntent(text, { afterWake: true })
+      this.log('[voice] ' + mode + (fromPending ? '(settle) ' : ' ') + '→ ' + JSON.stringify(text))
+      const valid = intent.action !== 'empty' && intent.action !== 'unknown' && intent.action !== 'error'
+      // v2.8.91：指令窗执行闸门。窗内环境音/别人说话被识别成「下一首/暂停」会直接执行——
+      // 有效意图在执行前必须过一次声纹闸门：非本人/纯背景不执行也不提示。
+      // 这是全链路唯一的声纹拦截点（唤醒点只记账）。
+      if (valid && this.speaker && this.speaker.hasProfile()) {
+        const merged = this.applyGate(this.mergeChunks(chunks))
+        const gate = await this.judgeGate(merged, intent)
         this.logDecision({
           mode, raw: text, action: intent.action, how: intent.how,
           speaker: gate.score, gate: gate.pass ? (gate.grey ? 'grey-pass' : 'pass') : 'reject'
@@ -1036,10 +873,8 @@ class VoiceEngine {
           this.log('[voice] ' + mode + ' 指令被声纹拒识 score=' +
             (gate.score == null ? 'n/a' : gate.score.toFixed(4)) +
             (gate.grey ? ' (灰区·低置信证据)' : '') + ' text=' + JSON.stringify(text))
+          this.resetStream()
           this.finishing = false
-          this.speculating = false
-          this.preDecoded = null
-          this.rotateKws()
           this.status('ready')
           return
         }
@@ -1047,22 +882,19 @@ class VoiceEngine {
           this.log('[voice] window speaker score=' + gate.score.toFixed(4) +
             (gate.grey ? ' pass(灰区·精确命中)' : ' pass'))
         }
-      } else if (intent.action !== 'empty' && intent.action !== 'unknown' && intent.action !== 'error') {
+      } else if (valid) {
         // 无声纹档案时也落一条流水（gate=off），保持误判数据完整
         this.logDecision({ mode, raw: text, action: intent.action, how: intent.how, speaker: null, gate: 'off' })
       }
       this.emit('voice:recognized', { text, intent, source: mode })
     } catch (err) {
-      this.log('[voice] ASR 失败: ' + ((err && err.message) || err))
+      this.log('[voice] 识别失败: ' + ((err && err.message) || err))
       this.emit('voice:recognized', { text: '', intent: { action: 'error' }, source: mode })
     }
+    this.resetStream()
     this.finishing = false
-    this.speculating = false
-    this.preDecoded = null
-    // v2.8.72：一条指令收完就换干净流，下一次唤醒不用背着上一句的残留
-    this.rotateKws()
     this.status('ready')
   }
 }
 
-module.exports = { VoiceEngine, assetsDir, SAMPLE_RATE }
+module.exports = { VoiceEngine, assetsDir, SAMPLE_RATE, wakeShapeIn }

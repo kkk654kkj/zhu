@@ -8,6 +8,8 @@
  *
  * 本测试验证：
  *   ① 轻微/很小声的录音也要能唤醒并识别（×0.3 与 ×0.05 两档）；
+ *      v2.8.101b：AGC 改成按峰值定标（AGC_TARGET / gainPeak），×0.3 已高于目标电平不放大，
+ *      ×0.05 才抬（实测 gain≈7），两档都必须唤醒 + 识别；
  *   ② 正常音量不被动增益（×1 时增益 ≤1.2，避免平白削顶）；
  *   ③ 增益有上限（×12），不会把静音也放大到破音。
  *
@@ -89,7 +91,11 @@ ok('正常音量输出峰值不被抬爆', r.gain * r.peak <= 0.96, '输出峰�
   const r = await runAt(0.3)
   ok('小声（×0.3）也能唤醒 + 识别', r.events.includes('wake') && r.events.includes('rec:next'),
     r.events.join(',') + ' gain=' + r.gain.toFixed(2))
-  ok('小声时增益确实抬起来了（>1.3）', r.gain > 1.3, 'gain=' + r.gain.toFixed(2))
+  // v2.8.101b：AGC 目标改成按最近峰值算（AGC_TARGET / gainPeak），不再是「×0.3 就必然抬」。
+  // 这段 fixture 原始峰值约 0.9，×0.3 后峰值 0.27 仍高于目标电平 0.12 —— 不该再放大，
+  // 放大只会把底噪一起抬起来。所以这里断言的是「没被额外放大」，抬升判据交给 ×0.05 那档。
+  ok('小声（×0.3）不额外放大（峰值已高于目标电平，gain ≤ 2）', r.gain <= 2,
+    'gain=' + r.gain.toFixed(2))
 }
 
 // ③ 极小（×0.05）：增益顶到上限也要能认
@@ -97,6 +103,7 @@ ok('正常音量输出峰值不被抬爆', r.gain * r.peak <= 0.96, '输出峰�
   const r = await runAt(0.05)
   ok('极小（×0.05）也能唤醒 + 识别', r.events.includes('wake') && r.events.includes('rec:next'),
     r.events.join(',') + ' gain=' + r.gain.toFixed(2))
+  ok('极小音量确实被抬起来了（gain > 3）', r.gain > 3, 'gain=' + r.gain.toFixed(2))
   ok('增益不超过 ×12（v2.8.79 上限从 6 提到 12）', r.gain <= 12.001, 'gain=' + r.gain.toFixed(2))
 ok('抬升后输出峰值不逼近满幅（峰值守卫）', r.gain * r.peak <= 0.96,
   '输出峰值≈' + (r.gain * r.peak).toFixed(3))
