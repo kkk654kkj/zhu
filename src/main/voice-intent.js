@@ -88,6 +88,18 @@ function isZhuSyl(syl) {
   return !!syl && ZHU_SYL_RE.test(syl)
 }
 
+/**
+ * 单字是否属于「猪」音族（拼音优先，字表兜底）。
+ * 残渣清理必须与唤醒判定同口径：wakeShapeAt 认 zh(u|ou|uo)，
+ * 字表 ZHU_WIDE 里没有 周/洲/舟/肘/烛，两者不一致会漏剥（v2.8.100 修复）。
+ */
+function isZhuChar(ch) {
+  if (!ch) return false
+  const syl = syllableOf(ch)
+  if (syl) return isZhuSyl(syl)
+  return new RegExp('[' + ZHU_WIDE + ']').test(ch)
+}
+
 /** 句首第 i 个音节起是不是「小猪 / 猪猪」这种两音节唤醒形态 */
 function wakeShapeAt(s, i) {
   if (!s || i < 0 || i + 1 >= s.length) return 0
@@ -158,7 +170,13 @@ const AMBIGUOUS_HOMOPHONES = [
   [/七个|七哥|七各/g, '切歌'],
   // v2.8.97：TTS 语料实测（test/_probe/tts）——语速偏慢时「切歌」被认成「企业哥」：
   // 「猪猪企业哥」不归一则判不出 next。三字组合无正常词义，只在指令比对时展开。
-  [/企业哥|企也哥|杰哥|杰歌|鞋歌/g, '切歌'],
+  // v2.8.100：白噪 0.02 下实测又出现「杰割 / 邪歌 / 鞋哥 / 邪戈」（猪猪切歌 → 猪猪鞋哥、
+  // 猪中鞋歌、猪猪邪歌）。都是「切歌」被远场噪声带偏的两字形态，无正常词义，只在指令比对时展开。
+  [/企业哥|企也哥|杰哥|杰歌|鞋歌|杰割|邪歌|鞋哥|邪戈|鞋割/g, '切歌'],
+  // v2.8.100：噪声下「猪猪」被读成 注重 / 猪中 / 出住 / 出租 / 朱重（zhong/chu 混同），
+  // 后接切歌族首字时整段剥掉，让「注重切歌 / 猪中鞋歌」回到「切歌」。
+  // lookahead 限定后接切歌族首字，避免「注重安全」这类正常话被削。
+  [/^(?:注重|猪中|中|出住|出租|朱重|助重|注种|猪种)(?=[切鞋杰邪])/g, ''],
   [/换手歌|换收歌|换首哥|换守歌/g, '换首歌'],
   [/上衣|上移|上义|上亿/g, '上一'],
   // v2.8.98：真机「小猪下一首」的「下」被认成 侠/掐/甲/夏/吓（导朱侠一首 / 小猪侠一手），
@@ -166,6 +184,10 @@ const AMBIGUOUS_HOMOPHONES = [
   // 两类都有正常话（「大侠一手好剑」「下一手棋」「上一瘦了五斤」），只管指令比对；
   // 归属靠 strictHit 的贴边闸门——归一后指令词必须贴句尾（rightSlack==0）才认。
   [/[侠掐甲夏吓虾]一[首手收守瘦受寿搜轴肘]/g, '下一首'],
+  // v2.8.100：ASR 把句尾「首」整个吞掉，只剩「下」的音（流式 transducer 实测：
+  // 小猪下一首 → 小猪侠义 / 小朱夏一）。句尾锚定 `$` 才不会把「大侠一手好剑」这类
+  // 句中组合带进来；且 only-in-window（afterWake 要求 rightSlack===0）双保险。
+  [/[侠掐甲夏吓虾][一以义意已]$/g, '下一首'],
   [/下一[手瘦受]/g, '下一首'],
   [/上一[手瘦受]/g, '上一首'],
   [/音亮|音良|因量|阴凉/g, '音量'],
@@ -224,12 +246,22 @@ function stripWakeAgain(s) {
   for (let k = 0; k < 3; k++) {
     const before = t
     t = t.replace(/^(给我|帮我|请|麻烦|那个|嗯|啊|哎)/, '')
-    t = t.replace(new RegExp('^(?:小[' + ZHU_WIDE + ']|[' + ZHU_WIDE + ']{2})'), '')
+    // v2.8.100 修复：这里必须与 hasWakeWord 同口径走**拼音层**。
+    // 旧版用字表 ZHU_WIDE（不含 周/洲/肘/烛），而 wakeShapeAt 认 zh(u|ou|uo)——
+    // 流式/离线 ASR 把「猪猪」写成「周周」时，唤醒判定通过、残渣剥不掉，
+    // 整句「周周小朱下一首」被当成 body，指令词 pos=4 超贴边余量 → 喊了没反应。
+    if (wakeShapeAt(t, 0)) { t = t.slice(2); continue }
+    if (!PINYIN) {
+      if (new RegExp('^小[' + ZHU_WIDE + ']').test(t)) { t = t.slice(2); continue }
+      if (new RegExp('^[' + ZHU_WIDE + ']{2}').test(t)) { t = t.slice(2); continue }
+    }
     if (t === before) break
   }
   // 仍贴着句首 1 字内的猪家族单字：唤醒被听成「早猪 / 到猪 / 猪」时的尾巴
-  const idx = t.search(new RegExp('[' + ZHU_WIDE + ']'))
-  if (idx >= 0 && idx <= 1) t = t.slice(idx + 1)
+  const top = Math.min(1, t.length - 1)
+  for (let i = 0; i <= top; i++) {
+    if (isZhuChar(t[i])) { t = t.slice(i + 1); break }
+  }
   return t
 }
 
@@ -419,9 +451,11 @@ function pickCandidate(cands, text) {
   return null
 }
 
-/** 去掉句尾语气词，便于「暂停吧 / 下一首啊」也能近似命中 */
+/** 去掉句尾语气词，便于「暂停吧 / 下一首啊」也能近似命中。
+ *  v2.8.100：加「儿」——噪声下实测「猪猪切各儿」（切各→切歌 归一后剩「切歌儿」），
+ *  儿化尾音属口语残留，剥掉才能贴边命中。 */
 function trimTail(s) {
-  return String(s).replace(/[吧啊呀哦呢嘛啦呗咯]+$/, '').replace(/[了的]+$/, '')
+  return String(s).replace(/[吧啊呀哦呢嘛啦呗咯儿]+$/, '').replace(/[了的]+$/, '')
 }
 
 function levenshtein(a, b) {

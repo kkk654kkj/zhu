@@ -1106,7 +1106,8 @@ function main() {
       /this\.finishing = false/.test(engine71))
     ok('v2.8.71/2.8.72：唤醒命中与指令收工都换新 KWS 流（同一条流命中过之后整段漏检）',
       // v2.8.96：onWake 里加了声纹拦截，rotateKws 距离变远——窗口放宽到 1400
-      /onWake\(keyword\) \{[\s\S]{0,1400}?this\.rotateKws\(\)/.test(engine71) &&
+      // v2.8.100：唤醒点声纹/复核双闸门降级为 shadow（只落日志），注释变长——窗口放宽到 4200
+      /onWake\(keyword\) \{[\s\S]{0,4200}?this\.rotateKws\(\)/.test(engine71) &&
       /rotateKws\(\) \{[\s\S]{0,120}?if \(!this\.kws\) return[\s\S]{0,400}?this\.kws\.createStream\(\)/.test(engine71) &&
       /this\.rotateKws\(\)[\s\S]{0,120}?this\.status\('ready'\)/.test(engine71) &&
       !/KWS_ROTATE_SAMPLES/.test(engine71) &&
@@ -1146,11 +1147,14 @@ function main() {
       /getContext:\s*\(/.test(read('src/main/main.js')) &&
       /recentActions: voiceRecentActions\.slice\(\)/.test(read('src/main/main.js')) &&
       fs.existsSync(path.join(ROOT, 'src/assets/voice/intent/intent-model.json')))
-    ok('v2.8.90：本地声纹排他（档案只在 userData）',
+    ok('v2.8.90/2.8.100：本地声纹排他（档案只在 userData，唤醒点只记账不拦截）',
       /VOICE_SPEAKER = require\('.\/voice-speaker'\)/.test(engine71) &&
-      // v2.8.96：唤醒/开窗路径从 shadow isOwner 改为 score() 硬拦（低分静默丢弃）
+      // v2.8.100：唤醒点声纹从「低分静默丢弃」降级为 shadow——只落 wake-shadow 日志，恒开窗。
+      // 依据：真机唤醒点本人 score 0.09~0.21 与陌生人 0.08~0.14 完全重叠，0.25 拦截线把本人 100% 拦死
+      //（真实日志 120 条里 108 条 wake-blocked）。执行闸门（judgeGate）照旧把关。
       /this\.speaker\.score\(merged, SAMPLE_RATE\)/.test(engine71) &&
-      /this\.speaker\.score\(merged, SAMPLE_RATE\)/.test(engine71) &&
+      /action: 'wake-shadow'/.test(engine71) &&
+      !/action: 'wake-blocked'/.test(engine71) &&
       fs.existsSync(path.join(ROOT, 'src/assets/voice/speaker/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx')) &&
       !/voice-speaker\.json[\s\S]{0,400}assets\/voice/.test(engine71))
     ok('v2.8.77/2.8.78：多流错位唤醒 + 兜底 180ms 起收',

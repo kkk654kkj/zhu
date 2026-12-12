@@ -699,17 +699,16 @@ class VoiceEngine {
    * 区分度不够，硬拦=本人喊不应。开窗本身无副作用，这里恒放行、日志攒数据。
    */
   async ownerOk(merged) {
-    // v2.8.96：从纯 shadow 改为「低分硬拦」。fallback 唤醒开窗路径与 KWS 主路径
-    // 同策略：score < 拦截线（0.25）的明显非人声（风扇/纯背景）不开窗不弹窗；
-    // 灰区及以上放行。无档案恒放行。
+    // v2.8.100：回退为纯 shadow（只记日志，恒放行）。
+    // 与 onWake 同一实测依据：唤醒点这段 0.4~1.0s 远场音频里声纹无可分性
+    // （本人 0.1317 vs 非本人 0.1085，完全重叠）。fallback 路径用的音频更短，
+    // 不可能比 onWake 可靠——它当闸门只会把本人真喊也挡掉。
+    // 拦截统一交给指令执行闸门（judgeGate，那一点音频长、人声占比高）。
     if (!this.speaker || !this.speaker.hasProfile()) return true
     try {
       const sc = await this.speaker.score(merged, SAMPLE_RATE)
-      const floor = this.speaker.threshold - SPK_GATE_DELTA
-      if (sc != null && sc < floor) {
-        this.log('[voice] fb 开窗被声纹拦（非人声） score=' + sc.toFixed(4))
-        return false
-      }
+      this.log('[voice] fb 开窗 speaker score=' + (sc == null ? 'n/a' : sc.toFixed(4)) +
+        ' → 放行（shadow）')
     } catch { /* 声纹失败放行 */ }
     return true
   }
@@ -861,41 +860,43 @@ class VoiceEngine {
     } catch {
       confirmed = true
     }
+    // v2.8.100：复核从「闸门」降级为「只记日志」。
+    // 2026-12-12 真机日志实测（voice-log.jsonl 108 条 wake-blocked + 7 条 wake-reject）：
+    //   复核把**用户真实喊的「小猪/猪猪」**判成「没没有/出租/这种/蜘蛛」，7/7 全灭；
+    //   根因是复核只截「命中瞬间最近 1.2s」，缺左上下文 + 远场噪声，Paraformer 必然吐碎片。
+    // KWS 词表已收敛为两音节（单字「猪」不在表内），复核的原始价值（挡单音幻觉）已由
+    // 词表本身承担；再拿它当硬闸门只会把真喊全歼。故：认不出也放行，只落盘观察。
     if (!confirmed) {
-      this.waking = false
-      this.logDecision({ mode: 'wake', raw: keyword, action: 'wake-reject',
-        how: 'asr-confirm', speaker: null, gate: 'reject', confirm: confirmText })
-      this.log('[voice] wake 复核未通过 kws=' + JSON.stringify(keyword) +
-        ' asr=' + JSON.stringify(confirmText) + ' —— 静默丢弃')
-      this.rotateKws()
-      return
+      this.logDecision({ mode: 'wake', raw: keyword, action: 'wake-unconfirmed',
+        how: 'asr-confirm', speaker: null, gate: 'pass', confirm: confirmText })
+      this.log('[voice] wake 复核未通过（放行观察） kws=' + JSON.stringify(keyword) +
+        ' asr=' + JSON.stringify(confirmText))
+    } else if (confirmText) {
+      this.log('[voice] wake 复核通过 asr=' + JSON.stringify(confirmText))
     }
-    if (confirmText) this.log('[voice] wake 复核通过 asr=' + JSON.stringify(confirmText))
-    // v2.8.92：唤醒声纹降级为 shadow（只记日志，恒放行）。
-    // v2.8.91 真机实测：真实链路（远场 + 放歌背景）本人分数只有 0.09~0.45，
-    // 0.60 硬拦把本人全部拒掉（用户喊猪没用）。KWS 命中本身已是一道声学匹配，
-    // 拦截交给执行闸门（SPK_GATE_DELTA 灰区）；shadow 日志攒够真实分布后再校准。
-    // v2.8.96：fan-noise 误唤醒实测（2026-12-11 日志）：风扇声 408 次 wake，
-    // 声纹 score 全部 0.09~0.24 被执行闸门拦下，但**开窗弹窗本身**就是打扰。
-    // KWS 命中不再直接开窗——score < 拦截线（threshold-SPK_GATE_DELTA=0.25）
-    // 的「明显不是人声」静默丢掉（rotateKws 已做）；灰区（0.25~0.35）仍放行开窗，
-    // 本人真喊的分数大头在 0.2+，误杀风险可接受；无档案不变。
+    // v2.8.100：唤醒点声纹从「低分硬拦」回退为纯 shadow（只记日志，恒放行）。
+    // 实测依据（2026-12-12，test/_probe/spk-selfsim.mjs + spk-sep.mjs）：
+    //   同一人两段真机录音 cosine 仅 0.15（TTS 长音频对照 0.70~0.95，模型本身正常）；
+    //   唤醒点本人 score 0.0911~0.2147（均值 0.1317），非本人 TTS 0.0777~0.1447（均值 0.1085）
+    //   —— 两组分布完全重叠，拦截线 0.25 把本人 100% 拦死，零区分度。
+    // 唤醒点只有 0.4~1.0s 远场音频且以风扇噪声为主，embedding 被噪声主导，任何阈值都分不开。
+    // 声纹只保留在指令执行闸门（那一点音频更长、人声占比高，实测成功指令 0.481/0.517）。
+    // v2.8.100：评分不参与判定，就不许它占用唤醒时延。CAMPPlus 一次推理约 200ms，
+    // 同步 await 会把「说完→开窗」从 170ms 拖到 410ms（voice-latency 实测）。
+    // 改成后台记账：开窗立刻走，分数回来再落盘。
     if (this.speaker && this.speaker.hasProfile()) {
       try {
         const merged = this.mergeChunks(this.speakerBuf)
-        const sc = await this.speaker.score(merged, SAMPLE_RATE)
-        const floor = this.speaker.threshold - SPK_GATE_DELTA
-        if (sc != null && sc < floor) {
-          this.waking = false
-          this.logDecision({ mode: 'wake', raw: keyword, action: 'wake-blocked',
-            how: 'kws', speaker: sc, gate: 'reject' })
-          this.log('[voice] wake 被声纹拦（非人声） score=' + sc.toFixed(4) +
-            ' < ' + floor.toFixed(2) + ' —— 静默丢弃')
-          return
-        }
-        this.log('[voice] wake speaker score=' + (sc == null ? 'n/a' : sc.toFixed(4)) +
-          ' → 开窗')
-      } catch { /* 声纹失败放行，不因它喊不应 */ }
+        Promise.resolve()
+          .then(() => this.speaker.score(merged, SAMPLE_RATE))
+          .then((sc) => {
+            this.logDecision({ mode: 'wake', raw: keyword, action: 'wake-shadow',
+              how: 'kws', speaker: sc, gate: 'pass' })
+            this.log('[voice] wake speaker score=' + (sc == null ? 'n/a' : sc.toFixed(4)) +
+              ' → 开窗（shadow）')
+          })
+          .catch(() => { /* 声纹失败不影响开窗 */ })
+      } catch { /* 同步异常也不影响开窗 */ }
     }
     // v2.8.71：唤醒命中后必须换一条**新的** KWS 流。
     // 同一条流命中过一次之后，后续整段音频全部漏检；只有 createStream() 换新流才 4/4 全中。
@@ -966,7 +967,12 @@ class VoiceEngine {
       if (!text || this.mode === 'idle' || this.mode !== mode) return
       // v2.8.98：指令窗内的话语本来就是「唤醒之后说的话」，给贴边判定放宽唤醒残渣
       const intent = this.resolveIntent(text, { afterWake: true })
-      const exact = intent.how === 'exact' || intent.how === 'exact1'
+      // v2.8.100：window 命中也要能提前收工。
+      // 窗内音频开头带着唤醒词残渣（「小猪下一首」常被整成「松下一首」/「宝珠下一首」），
+      // strictHit 对 afterWake 的 window 分支已经收紧到「dist===0 且 rightSlack===0 且 len>=3」，
+      // 与 exact 同强度；旧版只认 exact，导致这种真机最常见形态的偷跑白跑，
+      // 只能干等 VAD 静默 512ms（实测说完 413ms 才执行，差 13ms 就红）。
+      const exact = intent.how === 'exact' || intent.how === 'exact1' || intent.how === 'window'
       if (!exact) return
       if (!intent.action || intent.action === 'unknown' || intent.action === 'empty') return
       this.preDecoded = { text, intent }

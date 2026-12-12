@@ -45,7 +45,16 @@ function readWav(p) {
 const wav = readWav(path.join(ROOT, 'test/fixtures/voice-zhu-cut.wav'))
 // 8.05~8.62 就是真机录音里那个单独的「猪」——v2.8.97 起它不该唤醒
 const zhu = wav.subarray(Math.floor(8.05 * 16000), Math.floor(8.62 * 16000))
-const sil = (sec) => new Float32Array(Math.floor(16000 * sec))
+// 前置静音必须用真实房间噪声底，不能用数字全零：
+// AGC 见 RMS=0 会把增益推到上限（实测 gain 3.10 vs 真实噪底 1.43~1.85），
+// 把单字「猪」的尾音放大成「猪猪」幻觉——这是零信号的测试假象，不是产品缺陷。
+const ROOM = wav.subarray(0, Math.floor(2.0 * 16000))
+const sil = (sec) => {
+  const n = Math.floor(16000 * sec)
+  const out = new Float32Array(n)
+  for (let i = 0; i < n; i++) out[i] = ROOM[i % ROOM.length]
+  return out
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 function cat(...arrs) {
   let n = 0
