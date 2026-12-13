@@ -184,6 +184,54 @@ function main() {
     /ipcMain\.handle\('settings:patch'[\s\S]{0,800}?sanitizeSettingsPatch\(patch/.test(mainSrc))
   ok('托盘取消项覆盖系统关机窗口',
     /powerPending \|\| systemShutdownPending/.test(mainSrc))
+  /* v2.8.102（P1 回归哨兵）：power:set 必须有 TEST_HIDDEN 守卫。
+     事故：test/smoke.mjs 一条 powerSet('shutdown') 直接 store.patch 落盘，
+     而 cancelPowerAction() 从不回写 powerAfterQueue —— 每跑一次冒烟，真实
+     data/settings.json 就被永久钉成 "shutdown"，用户之后正常听歌、队列播完
+     就真关机（2026-12-12 11:48:41、11-18 13:42:09 两次 1074）。
+     这条哨兵盯两件事：① 后台实例不许写；② 前端拿得到返回值（不抛错）。 */
+  ok('power:set 带 TEST_HIDDEN 守卫（后台实例不许改「播放结束后」）',
+    /ipcMain\.handle\('power:set'[\s\S]{0,900}?TEST_HIDDEN\(\)[\s\S]{0,300}?setPowerAfterQueue\(kind\)/.test(mainSrc))
+  ok('power:set 被拒时返回当前值而不是抛错（调用方可判断链路）',
+    /if \(TEST_HIDDEN\(\) && kind !== powerAfterQueue\)[\s\S]{0,400}?return powerAfterQueue/.test(mainSrc))
+  /* 反方向也要拦：就算配置里残留了 shutdown（老版本/手工改的），后台实例到点也不许执行。 */
+  ok('runPowerAction 在后台实例里直接短路（配置残留 shutdown 也不会真关机）',
+    /function runPowerAction\(\) \{[\s\S]{0,500}?TEST_HIDDEN\(\)[\s\S]{0,400}?return/.test(mainSrc))
+  /* 冒烟脚本自身不许把生产配置写脏：必须读原值 → 复原 → 断言前后一致。 */
+  ok('smoke 的关机项读原值并复原（跑完不留下 shutdown）',
+    (() => {
+      const smokeSrc = read('test/smoke.mjs')
+      return /powerGet\(\)/.test(smokeSrc) &&
+        /powerSet\(before\)/.test(smokeSrc) &&
+        /after === v\.before/.test(smokeSrc)
+    })())
+  /* 静态哨兵只能证明「代码里写了守卫」，守卫生不生效要靠运行时单测。
+     power-guard.mjs 用 vm 装载真实函数体、打桩 store/execFile/setTimeout，
+     验证后台实例既不落盘也不真调 shutdown.exe。 */
+  if (fs.existsSync(path.join(ROOT, 'test/power-guard.mjs'))) {
+    const pgRun = spawnSync(process.execPath, ['test/power-guard.mjs'], { cwd: ROOT, encoding: 'utf8' })
+    ok('播放结束后守卫运行时单测 power-guard（22 项：正常实例照常 / 后台实例不落盘不关机 / 冒烟流程前后一致）',
+      pgRun.status === 0, (pgRun.stdout || '').trim().split('\n').slice(-1)[0])
+  }
+  /* v2.8.102（P2）：打包自检清单不许指向已删资产。
+     a8dcabc 换掉 KWS 后删了 src/assets/voice/asr/* 与 voice/kws/*，但
+     tools/stage-asar.sh 的自检 need 清单还留着那两个路径 —— 而自检段在
+     `set -euo pipefail` 下会 exit 1，等于**打包必挂**：改完代码打不出包。
+     这里直接把清单里的路径逐个对磁盘核对，删资产却忘改清单会当场红。 */
+  ok('stage-asar.sh 自检清单里的资产都真实存在（防「删了资产忘改清单 → 打包必挂」）',
+    (() => {
+      const sh = read('tools/stage-asar.sh')
+      const m = /' "\$ASAR" "\$OUT" "([^"]+)"/.exec(sh)
+      if (!m) return false
+      return m[1].split(',').every((f) => fs.existsSync(path.join(ROOT, f)))
+    })(),
+    (() => {
+      const sh = read('tools/stage-asar.sh')
+      const m = /' "\$ASAR" "\$OUT" "([^"]+)"/.exec(sh)
+      if (!m) return 'need 清单没找到'
+      const miss = m[1].split(',').filter((f) => !fs.existsSync(path.join(ROOT, f)))
+      return miss.length ? '缺: ' + miss.join(',') : '9 项全在'
+    })())
   ok('dlyric 配置入口用同一把清洗尺子',
     /dlyric:cfg[\s\S]{0,800}?sanitizeSettingsPatch\(/.test(mainSrc))
 

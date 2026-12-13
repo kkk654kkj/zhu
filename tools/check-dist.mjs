@@ -36,6 +36,32 @@ for (const f of soft) {
   const ok = fs.existsSync(path.join(dir, f))
   console.log((ok ? '· ' : '· ') + f + (ok ? '' : '（可选，缺失）'))
 }
+
+// v2.8.102：换装时拦住「带着关机设置出厂」的副本。
+// 事故：11-18 13:42、12-12 11:48 两次自己关机，都是 data/settings.json 里被
+// test/smoke.mjs 钉成 powerAfterQueue=shutdown，用户正常听歌、队列播完就关机。
+// 这里把它当成硬伤：关机/休眠是会替用户动手的动作，出厂前必须为 off。
+// 'quit'（播完关播放器）不算 —— 它不会动系统。
+const settingsPath = path.join(dir, 'data/settings.json')
+const RISKY = ['shutdown', 'hibernate']
+try {
+  if (!fs.existsSync(settingsPath)) throw Object.assign(new Error('missing'), { code: 'MISSING' })
+  // PowerShell 5.1 的 Set-Content -Encoding UTF8 会带 BOM，JSON.parse 直接抛
+  const raw = fs.readFileSync(settingsPath, 'utf8').replace(/^\uFEFF/, '')
+  const st = JSON.parse(raw)
+  const pv = (st.settings && st.settings.powerAfterQueue) || 'off'
+  const ok = !RISKY.includes(pv)
+  console.log((ok ? '✓ ' : '✗ ') + '播放结束后 powerAfterQueue = ' + pv +
+    (ok ? '' : '（危险：队列播完会自动关机/休眠，先改成 off 再出厂）'))
+  if (!ok) bad++
+} catch (e) {
+  if (e.code === 'MISSING') console.log('· 播放结束后（无 data/settings.json，首次启动会用默认 off）')
+  else {
+    // 配置坏了同样是硬伤 —— 旧代码在这里静默返回 undefined，等于放行
+    console.log('✗ 播放结束后：data/settings.json 读不出来（' + e.message + '）')
+    bad++
+  }
+}
 // v2.8.65/v2.8.101：语音版必须把模型与原生 addon 放在 app.asar.unpacked
 // v2.8.101 换成单模型流式 transducer（KWS 与离线 Paraformer 已删）
 const voiceBase = path.join(dir, 'resources/app.asar.unpacked/src/assets/voice')

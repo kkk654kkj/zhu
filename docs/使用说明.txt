@@ -1,5 +1,27 @@
-猪专属播放器 使用说明（v2.8.101）
+猪专属播放器 使用说明（v2.8.102）
 ==============================
+
+★ v2.8.102 修复（把「测试跑完自己关机」这个坑堵死）
+① 现象：11-18 13:42、12-12 11:48 两次机器自己关机。查日志确认不是你操作的 ——
+   两次都是「队列播完 → 15 秒后 shutdown.exe」，而触发它的配置是冒烟测试写进去的。
+② 根因：test/smoke.mjs 里那项「关机请求可下发可取消」直接 powerSet('shutdown')，
+   可 powerSet 会 store.patch 落盘，而 powerCancel() 只清 15 秒定时器、**从不把
+   powerAfterQueue 改回 off**。于是每跑一次冒烟，真实 data/settings.json 就被永久
+   钉成 "shutdown"；你之后正常双击启动器听歌，队列一播完就真关机。
+③ 修法一（测试自身）：该项改成「读原值 → 设 shutdown → 取消 → 设回原值 → 断言
+   前后一致」，跑完不在任何目录留下 shutdown。顶上用法说明也补了「必须设
+   LX_TEST_HIDDEN=1 + LX_DATA=<独立目录>」。
+④ 修法二（主进程兜底）：power:set 加 TEST_HIDDEN 守卫 —— 后台/自动化实例改不动
+   「播放结束后」设置，只记一条日志并返回当前值（不抛错）。runPowerAction 同样短路：
+   就算配置里残留了 shutdown，后台实例到点也不执行。
+⑤ 修法三（配置复位）：四个副本里被测试写脏的 settings.json 已改回 off，各自留了
+   .bak-20261213_155559 备份。
+⑥ 新增运行时单测 test/power-guard.mjs（22 项）：用 vm 装载真实函数体，打桩
+   store/execFile/setTimeout，验「正常实例照常进 15 秒反悔窗口并真调 shutdown /s /t 30」
+   与「后台实例既不落盘也不真关机」两侧。main-static 加了 4 道静态哨兵（power:set 守卫、
+   拒改返回值、runPowerAction 短路、smoke 复原）。
+⑦ 出厂体检 tools/check-dist.mjs 也加了这一道：副本里 data/settings.json 的 powerAfterQueue 若是 shutdown/hibernate 直接判红，配置文件读不出来同样判红（以前是静默放行）。
+验证：main-static 194、power-guard 22/22、其余 28 个测试全绿。
 
 ★ v2.8.101 改动（换掉唤醒检测器：单模型流式识别，误唤醒归零）
 ① 问题：v2.8.100 拆掉声纹/复核两道闸门后，误唤醒立刻反弹。你报的那一轮日志里
