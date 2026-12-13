@@ -537,7 +537,7 @@
       syncPanel()
       syncVoiceStatus(s)
       setDucking(s.state === 'listening' && s.duck !== false)
-      if (s.state === 'listening') say('在听，请说指令…', 8000)
+      if (s.state === 'listening') say('在听，请说指令…', 2500) // v2.8.103：缩短空窗提示
       else if (s.state === 'error') say('语音模型加载失败：' + (s.error || '未知错误'), 6000)
       else if (s.state === 'ready' || s.state === 'off') {
         if (s.enabled) startMic()
@@ -546,13 +546,16 @@
     })
     api.onVoiceWake(function (p) {
       orb.classList.add('listening')
-      say('听到「' + ((p && p.keyword) || '唤醒词') + '」，请说指令…', 6000)
+      say('听到「' + ((p && p.keyword) || '唤醒词') + '」，请说指令…', 2500) // v2.8.103
     })
     api.onVoiceRecognized(function (p) {
       orb.classList.remove('listening')
       setDucking(false)
       if (!p) return
-      say(p.text ? '听到：' + p.text : '没听清，再说一次')
+      // v2.8.103：失败提示短且文案正确（旧版把唤醒词当结果念成「听到：小猪」并停留 2.8s，
+      // 主观形成「空窗」，挡着二次唤醒）
+      var failed = !p.intent || p.intent.action === 'empty' || p.intent.action === 'unknown' || p.intent.action === 'error'
+      say(failed ? '没听清，再说一次' : (p.text ? '听到：' + p.text : '好的'), failed ? 1600 : 2200)
       if (isMain() && p.intent) execute(p.intent)
     })
 

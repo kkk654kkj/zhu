@@ -64,6 +64,13 @@ const CMD_SETTLE_MS = 150
 const DRAIN_MS = 260
 /* 唤醒门控的尾音保留：话音停下后继续喂这么久，让流式模型吐出最后一个字 */
 const GATE_HOLD_MS = 700
+/* v2.8.103 唤醒后宽限续听：
+ * 真机日志（用户实测）显示喊完「小猪/猪猪」后仅 0.5~1.0s 就收工，text 只有唤醒词——
+ * 流式模型出字固有滞后 0.5~0.85s，而 VAD 把「唤醒词后的自然停顿」当句尾（450ms 静音）
+ * 提前收工，指令字还在模型管道里没吐出窗口就关了。表现为「识别时间过短、灵敏性过高、
+ * 读不到指令」。修法：唤醒态且尚未解析出实质指令时，VAD 报 end/timeout 不收工，重置端点
+ * 继续听；宽限 4000ms 到点仍无指令才承认「没听清」。点挂件/已拿到指令的路径不受影响。 */
+const WAKE_ECHO_GRACE_MS = 4000
 
 /* 唤醒形态（文本层，两音节，单字不算）：
  *   小猪 / 小朱 / 晓珠 …（小 + zhu 族）
@@ -162,6 +169,7 @@ class VoiceEngine {
     this.cmdTimer = null
     this.finishing = false
     this.vad = new VadTracker({ endSilenceMs: 450 })
+    this.wakeGraceSamples = 0 // v2.8.103：唤醒态无实质指令时的续听宽限累计采样数
     this.lastCommandAt = 0
     this.fbWokeSeg = 0
     this.micStat = { sum: 0, n: 0, max: 0, at: 0 }
@@ -517,6 +525,10 @@ class VoiceEngine {
     }
     const settle = Math.round(CMD_SETTLE_MS * SAMPLE_RATE / 1000)
     const drain = Math.round(DRAIN_MS * SAMPLE_RATE / 1000)
+    const grace = Math.round(WAKE_ECHO_GRACE_MS * SAMPLE_RATE / 1000)
+    /* v2.8.103：唤醒态且还没解析出实质指令时累计宽限音频（点挂件 / 已有指令不走这条） */
+    const noCommand = this.mode === 'wake' && !this.pending
+    if (noCommand) this.wakeGraceSamples += n
     /* 已经认出可执行指令 + 静音够 150ms：立刻收工，**不再等排空**。
      * 排空只用于「靠 VAD 判说完、但还没认出指令」那条路。理由是实测：
      * 识别器要把最后一个字吐出来，得再吃约 0.5 秒尾巴（原始识别器逐块喂
@@ -526,8 +538,15 @@ class VoiceEngine {
       this.finishCommand(true)
       return
     }
+    /* v2.8.103 唤醒后宽限续听：text 还只有唤醒词（模型滞后）就被 VAD 判说完 → 旧版立刻收工，
+     * 读不到随后才吐出的指令字。宽限内重置端点继续听；到点仍无指令才承认「没听清」。 */
+    if (noCommand && this.wakeGraceSamples < grace) {
+      if (this.vadDone) { this.vad.reset(); this.vadDone = null }
+      return
+    }
     if (this.vadDone === 'timeout') this.finishCommand()
     else if (this.vadDone && this.cmdStable >= drain) this.finishCommand()
+    else if (noCommand && this.wakeGraceSamples >= grace) this.finishCommand()
   }
   /* ---------------- 软件增益（v2.8.75） ---------------- */
 
@@ -783,6 +802,7 @@ class VoiceEngine {
     this.cmdSilent = 0
     this.cmdStable = 0
     this.vadDone = null
+    this.wakeGraceSamples = 0 // v2.8.103：每条指令独立计宽限
     this.finishing = false
     this.vad.reset()
     if (!opts.keepStream) this.resetStream()
