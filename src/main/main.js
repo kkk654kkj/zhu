@@ -697,6 +697,17 @@ function setPowerAfterQueue(kind) {
  * 循环模式列表回卷也算一次播完，用户要的就是那个时刻关机。
  */
 function runPowerAction() {
+  // v3.3.82（P1）：后台/自动化实例永远不执行「播放结束后」动作。
+  // 测试实例跑在真实机器上（音乐库是真的、用户是真的），一旦因为配置里残留的
+  // shutdown 走到这里，15 秒后就是一次真关机 —— 而测试自己根本不关心这个副作用。
+  if (TEST_HIDDEN()) {
+    if (powerAfterQueue !== 'off') {
+      logLine('[power] 后台实例忽略队列结束动作：' + powerAfterQueue)
+      powerAfterQueue = 'off'
+      store.patch({ settings: { powerAfterQueue: 'off' } })
+    }
+    return
+  }
   if (powerAfterQueue === 'off') return
   const kind = powerAfterQueue
   powerAfterQueue = 'off'
@@ -2896,7 +2907,21 @@ function registerPowerIpc() {
     runPowerAction()
   })
   ipcMain.handle('power:get', () => powerAfterQueue)
-  ipcMain.handle('power:set', (e, kind) => { setPowerAfterQueue(kind); return powerAfterQueue })
+  ipcMain.handle('power:set', (e, kind) => {
+    // v3.3.82（P1）：后台/自动化实例不许改「播放结束后」设置。
+    // setPowerAfterQueue() 会 store.patch 落盘，而 test/smoke.mjs 以前只断言「能下发、能取消」
+    // 就收工 —— cancelPowerAction() 从不回写 powerAfterQueue。结果是每跑一次冒烟，真实
+    // data/settings.json 就被永久钉成 "shutdown"；用户之后正常双击启动器听歌、队列播完
+    // 就真关机（2026-12-12 11:48:41、11-18 13:42:09 两次 1074 都出自测试留下的配置）。
+    // 本文件别处还有 20 多个 TEST_HIDDEN 守卫，唯独这条会造成跨会话的不可逆副作用。
+    // 返回当前值而不是抛错：调用方拿得到返回值就足以判断链路通不通。
+    if (TEST_HIDDEN() && kind !== powerAfterQueue) {
+      logLine('[power] 后台实例拒绝改动「播放结束后」：' + kind + '（保持 ' + powerAfterQueue + '）')
+      return powerAfterQueue
+    }
+    setPowerAfterQueue(kind)
+    return powerAfterQueue
+  })
   ipcMain.handle('power:cancel', () => cancelPowerAction())
 
   // 睡眠定时（v2.2：入口从托盘移到 app 内播放条）
@@ -2957,7 +2982,13 @@ logLine('stage: testHidden=' + TEST_HIDDEN() + ' raw=' + String(process.env.LX_T
 // 由那边弹出/聚焦窗口）。此时本进程必须直接退出，否则会开双实例（抢 mpv、抢缓存）。
 let gotLock = false
 try {
-  gotLock = app.requestSingleInstanceLock()
+  // v3.3.82：后台实测专用。某些目录（权限不足 / 网络盘）Chromium 建不了 SingletonLock，
+  // 报 "Lock file can not be created! Error code: 5" 后主进程直接退出，CDP 起不来，
+  // 冒烟与成品实测都跑不了。测试实例本来就该独立运行；两个开关同时给才放行，
+  // 不影响正常单实例语义（本地版 v3.3.29 早已有同款守卫，这里补的是版本差异）。
+  gotLock = (process.env.LX_TEST_HIDDEN === '1' && process.env.LX_TEST_NO_LOCK === '1')
+    ? true
+    : app.requestSingleInstanceLock()
 } catch (err) {
   // v3.3.10：锁 API 抛异常 ≠ 已有实例在跑。以前 gotLock 保持 false 直接退出，
   // 变成「永远启动不了」（data 目录被杀软锁定等便携环境常见）。fail-open 更安全：

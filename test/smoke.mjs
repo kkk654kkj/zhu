@@ -5,6 +5,10 @@
  *
  * 用法：
  *   1) 按交接文档 §9.1 起开发版，必须带 --remote-debugging-port=9272
+ *      **并且必须设 LX_TEST_HIDDEN=1 + LX_DATA=<独立目录>**。
+ *      v3.3.82（P1）：以前没人管 LX_DATA，冒烟直接跑在真实 data/ 上 —— 一条
+ *      powerSet('shutdown') 就把用户配置钉成关机（见下方该项注释）。现在两项
+ *      断言都要求隔离，主进程侧也加了 TEST_HIDDEN 守卫兜底。
  *   2) node test/smoke.mjs            # 默认端口 9272
  *      CDP_PORT=9222 node test/smoke.mjs
  *
@@ -223,13 +227,21 @@ const CASES = [
      })()`,
     (v) => v === true],
 
-  ['主进程：关机请求可下发可取消（不 reject）',
+  // v3.3.82 修 P1：这一项以前直接 powerSet('shutdown') 就完事，只 powerCancel() 清 15 秒
+  // 定时器 —— 而 cancelPowerAction() 压根不回写 powerAfterQueue。结果是每跑一次冒烟，
+  // 真实 data/settings.json 就被永久写成 "shutdown"；用户之后正常双击启动器听歌，队列播完
+  // 就真关机（2026-12-12 11:48、11-18 13:42 两次 1074 都是这么来的）。
+  // 现在：无条件复原原值，并断言"跑完之后设置跟跑之前一致"。
+  ['主进程：power:set 可下发可取消，且不改动既有设置',
     `(async () => {
+       const before = await window.api.powerGet()
        const r = await window.api.powerSet('shutdown')
        const c = await window.api.powerCancel()
-       return r === 'shutdown' && c !== undefined
+       await window.api.powerSet(before)
+       const after = await window.api.powerGet()
+       return { before, after, r, c }
      })()`,
-    (v) => v === true],
+    (v) => !!v && v.after === v.before && v.c !== undefined],
 
   ['主进程：dlyric:cfg 可写（桌面歌词配置链不抛）',
     `(async () => {
