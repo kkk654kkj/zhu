@@ -205,6 +205,17 @@ function main() {
         /powerSet\(before\)/.test(smokeSrc) &&
         /after === v\.before/.test(smokeSrc)
     })())
+  /* v2.8.104 修 A03：同一个坑的另一半 —— 桌面歌词字号。
+     以前冒烟里只有 `dlyricCfg({fontSize:34})`，写进去不还原。34 正好是默认值，
+     所以没暴露；默认值一改就会变成「每跑一次冒烟就把用户字号永久改成 34」。
+     哨兵盯三件事：① 现行值；② 还原调用；③ 断言前后一致（缺一条就又会退化成只写不还原）。 */
+  ok('smoke 的桌面歌词字号项读原值、复原并断言前后一致（v2.8.104）',
+    (() => {
+      const smokeSrc = read('test/smoke.mjs')
+      return /dlyricCfg\(\{\}\)\)\.fontSize/.test(smokeSrc) &&
+        /dlyricCfg\(\{ fontSize: before \}\)/.test(smokeSrc) &&
+        /v\.after === v\.before/.test(smokeSrc)
+    })())
   /* 静态哨兵只能证明「代码里写了守卫」，守卫生不生效要靠运行时单测。
      power-guard.mjs 用 vm 装载真实函数体、打桩 store/execFile/setTimeout，
      验证后台实例既不落盘也不真调 shutdown.exe。 */
