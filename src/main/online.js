@@ -1087,7 +1087,49 @@ const FLAC_PREFER = 'lossless'
  * 所以拿不到就当没有，直接走后面的降级链路，绝不影响能出声这件事。
  */
 const QING_BASES = ['https://musicserver.haitangw.cc/v1', 'https://qt.haitangw.net/v1']
-const QING_SECRET = 'qm-gw-7c1f4e9a2b8d5360e1a7c4f9b2d8036c'
+/**
+ * 青听网关的 HMAC 密钥（v3.3.83 修 A01）。
+ *
+ * 以前这里是明文字面量。问题不在于「客户端要签名就必须有密钥」（那点没法绕），
+ * 而在于**它被提交进了仓库**：`git ls-remote https://github.com/kkk654kkj/zhu.git`
+ * 不要任何凭据就能通，等于把上游网关的签名密钥随源码和 asar 一起发出去，
+ * 谁 clone 下来都能拿它刷别人的票、耗共用额度。密钥一旦这么扩散就只当已泄露。
+ *
+ * 现在只从两处取，都不进 git、不进 asar：
+ *   ① 环境变量 `LX_QING_SECRET`（开发/临时调试用）
+ *   ② userData 下的 `qing-secret.txt`（一行 UTF-8，首尾空白自动去掉）
+ *
+ * 两处都没有 → 返回空串，整条青听链路自动降级（领不到票 → qingResolveOnce
+ * 返回 null → 后面的 GDStudio / ChKSz 兜底照常跑），绝不影响「能出声」。
+ * 降级只在启动后第一次用到时打一行日志，不刷屏。
+ */
+let qingSecretCache = null
+
+/** 密钥候选文件：userData（由 initManifest 的路径推出）+ 仓库 data/ 兜底 */
+function qingSecretPaths() {
+  const out = []
+  try {
+    if (manifestPath) out.push(path.join(path.dirname(manifestPath), 'qing-secret.txt'))
+  } catch (err) { /* 忽略 */ }
+  try { out.push(path.join(__dirname, '..', '..', 'data', 'qing-secret.txt')) } catch (err) { /* 忽略 */ }
+  return out
+}
+
+function qingSecret() {
+  if (qingSecretCache !== null) return qingSecretCache
+  let v = String(process.env.LX_QING_SECRET || '').trim()
+  if (!v) {
+    for (const p of qingSecretPaths()) {
+      try {
+        const s = fs.readFileSync(p, 'utf8').trim()
+        if (s) { v = s.split(/\r?\n/)[0].trim(); break }
+      } catch (err) { /* 换下一个 */ }
+    }
+  }
+  qingSecretCache = v
+  if (!v) logger('[qing] 未配置签名密钥（LX_QING_SECRET 或 data/qing-secret.txt），青听链路降级')
+  return v
+}
 
 /**
  * 客户端身份（v3.3.80）。**服务端是按 appId 决定「这台客户端支持哪些源」的**：
@@ -1294,7 +1336,14 @@ const qingDevice = crypto.randomBytes(8).toString('hex')
 
 function setQingEnabled(on) { qingOn = on !== false }
 
+/**
+ * v3.3.83（A01）：把签名密钥从源码里摘出去之后，这一层要能「没密钥就整条链路不动」。
+ * 返回 null 表示本机没配密钥 —— 调用方据此短路，连请求都不发（不浪费上游额度、
+ * 也不把一串注定 401 的请求打到别人网关上）。
+ */
 function qingHeaders(method, url, body, ticket, app) {
+  const secret = qingSecret()
+  if (!secret) return null
   const id = (app && app.id) || QING_APP.desktop.id
   const ver = (app && app.ver) || QING_APP.desktop.ver
   const ts = String(Date.now())
@@ -1309,7 +1358,7 @@ function qingHeaders(method, url, body, ticket, app) {
     'X-Qing-Device-Id': qingDevice,
     'X-Qing-Ts': ts,
     'X-Qing-Nonce': nonce,
-    'X-Qing-Sign': crypto.createHmac('sha256', QING_SECRET).update(raw, 'utf8').digest('hex')
+    'X-Qing-Sign': crypto.createHmac('sha256', secret).update(raw, 'utf8').digest('hex')
   }
   if (ticket) h.Authorization = 'Bearer ' + ticket
   return h
@@ -1323,6 +1372,8 @@ function qingHeaders(method, url, body, ticket, app) {
 const qingTicketWaiters = new Set()   // 当前领票的等待者 signal
 let qingTicketCtrl = null             // 共享领票请求的内部控制器
 async function qingEnsureTicket(opts = {}) {
+  // v3.3.83（A01）：本机没配签名密钥 → 整条青听链路直接不动
+  if (!qingSecret()) return ''
   if (qingTicket && Date.now() < qingTicketExp) return qingTicket
   const signal = opts.signal
   if (!qingTicketPending) {
@@ -1724,6 +1775,8 @@ async function testExtraKey(key) {
 
 /** 面板上「测试网关」用：领票 + 拿一首固定歌换直链，判断这条线还活着没 */
 async function qingSelfTest() {
+  // v3.3.83（A01）：没密钥就别报「线路不通」—— 那是误导，会让人去查网络
+  if (!qingSecret()) return { ok: false, error: '未配置青听签名密钥（LX_QING_SECRET 或 data/qing-secret.txt）' }
   const t0 = Date.now()
   try {
     const ticket = await qingEnsureTicket()
@@ -2285,6 +2338,8 @@ module.exports = {
     after: LEVEL_BAD_AFTER,
     ttl: LEVEL_BAD_TTL
   },
+  // 测试接缝：签名密钥来源（v3.3.83 A01），生产代码只经 qingHeaders 调用
+  __qingTest: { secret: qingSecret, paths: qingSecretPaths, headers: qingHeaders },
   search,
   getPlayable,
   invalidateUrl,

@@ -415,15 +415,39 @@ function normName(s) {
 }
 
 /**
+ * 文件名清洗（v2.8.80 / 本轮同步到联网版）：先在拆段之前把「音轨号 / 格式标记 /
+ * 破折号变体」洗掉。
+ *   · `[320K]` `(无损)` `[FLAC]` 之类格式标记整段去掉；
+ *   · 把各种破折号（– — － ― −）统一成 '-'。
+ * 真机曲库里「01. 晴天 - 周杰伦」「夜曲 - 周杰伦 [320K]」都不少见，
+ * 不洗的话音轨号会跑到歌名里、格式标记会跑到歌手名里 —— 联网版还会拿这份
+ * 脏 title/artist 去远端搜索，命中率直接掉。
+ */
+const FORMAT_JUNK_RE = /[\[(（【]\s*(?:\d{2,3}\s*k|320k|128k|192k|flac|ape|wav|dsd|hq|sq|mp3|m4a|aac|无损|高音质|高清|母带|试听|完整版)\s*[\])）】]/gi
+
+function cleanFileBase(name) {
+  let s = String(name || '')
+  s = s.replace(FORMAT_JUNK_RE, ' ')
+  s = s.replace(/[–—－―−]/g, '-')
+  s = s.replace(/\s+/g, ' ').trim()
+  // 前导音轨号：`01.` `07、` `04:` / `03 - ` / `[04] `（后面必须还有内容才剥）
+  s = s.replace(/^\s*\d{1,3}\s*[.、,，:：]\s*/, '')
+  s = s.replace(/^\s*\d{1,3}\s*[-_]\s+(?=\S)/, '')
+  s = s.replace(/^\s*[\[【(（]\d{1,3}[\]】)）]\s*/, '')
+  return s.trim()
+}
+
+/**
  * 从文件名拆「A - B」。只认 ' - '（两侧带空格），无空格单连字符交给
  * resolveNameSegments 用 LRC 的 [ar:] 佐证后再决定，避免拆坏歌名。
  */
 function splitFileNameSegments(nameBase) {
-  const idx = nameBase.lastIndexOf(' - ')
+  const base = cleanFileBase(nameBase)
+  const idx = base.lastIndexOf(' - ')
   if (idx > 0) {
-    return [nameBase.slice(0, idx).trim(), nameBase.slice(idx + 3).trim()]
+    return [base.slice(0, idx).trim(), base.slice(idx + 3).trim()]
   }
-  return [nameBase.trim(), null]
+  return [base.trim(), null]
 }
 
 /**
@@ -431,13 +455,14 @@ function splitFileNameSegments(nameBase) {
  * 返回 { title, artist }（可能为 null，交给上层兜底）。
  */
 function resolveNameSegments(nameBase, lrcMeta) {
-  let [a, b] = splitFileNameSegments(nameBase)
+  const base = cleanFileBase(nameBase)
+  let [a, b] = splitFileNameSegments(base)
   // 无 ' - ' 时，用 LRC 的 [ar:] 佐证「歌手-歌名」这种紧凑写法
   if (!b) {
-    const idx = nameBase.lastIndexOf('-')
-    if (idx > 0 && idx < nameBase.length - 1) {
-      const x = nameBase.slice(0, idx).trim()
-      const y = nameBase.slice(idx + 1).trim()
+    const idx = base.lastIndexOf('-')
+    if (idx > 0 && idx < base.length - 1) {
+      const x = base.slice(0, idx).trim()
+      const y = base.slice(idx + 1).trim()
       if (x && y && lrcMeta && lrcMeta.ar) {
         if (normName(x) === normName(lrcMeta.ar) && normName(x) !== normName(y)) {
           a = x
@@ -1132,5 +1157,5 @@ class Library {
 
 module.exports = {
   Library, fileId, AUDIO_EXT, MIME_BY_EXT, resolveCoverPath, COVER_EMBEDDED, readEmbeddedLyric,
-  __test: { splitFileNameSegments, resolveNameSegments, normName, readLrcMeta, parseTrack }
+  __test: { splitFileNameSegments, resolveNameSegments, cleanFileBase, normName, readLrcMeta, parseTrack }
 }

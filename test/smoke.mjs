@@ -243,12 +243,23 @@ const CASES = [
      })()`,
     (v) => !!v && v.after === v.before && v.c !== undefined],
 
-  ['主进程：dlyric:cfg 可写（桌面歌词配置链不抛）',
+  // v3.3.83 修 A03：这一项以前只 `dlyricCfg({fontSize:34})` 就判 `!!r`，
+  // **写进去的值从来不还原**。34 恰好是 DEFAULT_SETTINGS.desktopLyric.fontSize，
+  // 所以现在看不出污染；但只要哪天改了默认字号，每跑一次冒烟就会把真实
+  // data/settings.json 的字号永久改成 34 —— 和上面关机那一项是同一类事故
+  // （测试改了生产状态却不复原），只是还没踩到。
+  // 现在：读原值 → 写一个和原值不同的字号 → 断言确实写进去了 → 还原 → 断言回到原值。
+  ['主进程：dlyric:cfg 可写、写进去的值生效，且跑完复原原值',
     `(async () => {
-       const r = await window.api.dlyricCfg({ fontSize: 34 })
-       return !!r
+       const before = (await window.api.dlyricCfg({})).fontSize
+       const probe = before === 42 ? 43 : 42
+       const r = await window.api.dlyricCfg({ fontSize: probe })
+       const written = (await window.api.dlyricCfg({})).fontSize
+       await window.api.dlyricCfg({ fontSize: before })
+       const after = (await window.api.dlyricCfg({})).fontSize
+       return { before, probe, written, after, ok: !!r }
      })()`,
-    (v) => v === true]
+    (v) => !!v && v.ok === true && v.written === v.probe && v.after === v.before]
 ]
 
 

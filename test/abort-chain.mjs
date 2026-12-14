@@ -17,6 +17,12 @@ const src = fs.readFileSync(target, 'utf8')
 // online.js 里的 require('./xxx') 必须按它自己的目录解析（v3.3.66 新增 ./http-util）
 const mainRequire = createRequire(target)
 
+// v3.3.83：青听签名密钥不再写死在源码里（A01，源码随匿名可读的仓库外发，
+// 明文字面量等于已泄露），只从 LX_QING_SECRET / data/qing-secret.txt 取。
+// 本套件专门验「领票链路」的并发/取消语义，必须先把密钥喂进去；
+// 不给密钥时链路整体短路的行为由 test/qing-secret.mjs 单独守护。
+process.env.LX_QING_SECRET = process.env.LX_QING_SECRET || 'unit-test-secret-0123456789'
+
 function loadOnline() {
   const mod = { exports: {} }
   const factory = new Function(

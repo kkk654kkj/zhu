@@ -218,6 +218,17 @@ function main() {
         /powerSet\(before\)/.test(smokeSrc) &&
         /after === v\.before/.test(smokeSrc)
     })())
+  /* v3.3.83 修 A03：同一个坑的另一半 —— 桌面歌词字号。
+     以前冒烟里只有 `dlyricCfg({fontSize:34})`，写进去不还原。34 正好是默认值，
+     所以没暴露；默认值一改就会变成「每跑一次冒烟就把用户字号永久改成 34」。
+     哨兵盯三件事：① 现行值；② 还原调用；③ 断言前后一致（缺一条就又会退化成只写不还原）。 */
+  ok('smoke 的桌面歌词字号项读原值、复原并断言前后一致（v3.3.83）',
+    (() => {
+      const smokeSrc = read('test/smoke.mjs')
+      return /dlyricCfg\(\{\}\)\)\.fontSize/.test(smokeSrc) &&
+        /dlyricCfg\(\{ fontSize: before \}\)/.test(smokeSrc) &&
+        /v\.after === v\.before/.test(smokeSrc)
+    })())
   /* 静态哨兵只能证明「代码里写了守卫」，守卫生不生效要靠运行时单测。
      power-guard.mjs 用 vm 装载真实函数体、打桩 store/execFile/setTimeout，
      验证后台实例既不落盘也不真调 shutdown.exe。 */
@@ -1488,6 +1499,44 @@ function main() {
         /onlineResolveLink: \(text\) => invoke\('online:resolveLink', text\)/.test(pl80) &&
         /window\.api\.onlineResolveLink\(kw\)/.test(ui80) &&
         /this\.list = \[link\.song\]/.test(ui80))
+    }
+
+    // ===== v3.3.83 审查修复 =====
+    {
+      const on83 = read('src/main/online.js')
+      const lib83 = read('src/main/library.js')
+      const smk83 = read('test/smoke.mjs')
+
+      /* A01（P0）：青听签名密钥曾是明文字面量，而本仓库匿名可读
+         （git ls-remote 免凭据即通），等于把上游网关的 HMAC 密钥随源码发出。
+         密钥一旦这样扩散就只当已泄露 —— 现在只从 LX_QING_SECRET 或
+         data/qing-secret.txt 取，两处都没有就整条链路降级。 */
+      ok('v3.3.83：青听签名密钥不在源码里（改由 LX_QING_SECRET / data/qing-secret.txt 注入）',
+        !/qm-gw-[0-9a-f]{16,}/i.test(on83) &&
+        !/\bQING_SECRET\b/.test(on83) &&
+        /process\.env\.LX_QING_SECRET/.test(on83) &&
+        /qing-secret\.txt/.test(on83) &&
+        /function qingSecret\(\)/.test(on83))
+      ok('v3.3.83：没配密钥时青听链路整体短路（不发注定 401 的请求、不报成线路不通）',
+        /if \(!qingSecret\(\)\) return ''/.test(on83) &&
+        /if \(!qingSecret\(\)\) return \{ ok: false, error: '未配置青听签名密钥/.test(on83) &&
+        /const secret = qingSecret\(\)[\s\S]{0,80}?if \(!secret\) return null/.test(on83))
+
+      /* A02（P1）：联网版漏了 v2.8.80 的文件名清洗，脏 title/artist 会被拿去远端搜索，
+         命中率直接掉。 */
+      ok('v3.3.83：联网版补上文件名清洗（音轨号 / 格式噪音 / 破折号归一）',
+        /function cleanFileBase\(name\)/.test(lib83) &&
+        /const FORMAT_JUNK_RE =/.test(lib83) &&
+        /const base = cleanFileBase\(nameBase\)/.test(lib83) &&
+        /cleanFileBase,/.test(lib83) &&
+        fs.existsSync(path.join(ROOT, 'test/name-clean.mjs')))
+
+      /* A03（P1）：冒烟的歌词字号项只写不还原。 */
+      ok('v3.3.83：冒烟的歌词字号项读原值 → 写 → 断言生效 → 还原 → 断言一致',
+        /dlyricCfg\(\{\}\)\)\.fontSize/.test(smk83) &&
+        /dlyricCfg\(\{ fontSize: probe \}\)/.test(smk83) &&
+        /dlyricCfg\(\{ fontSize: before \}\)/.test(smk83) &&
+        /v\.after === v\.before/.test(smk83))
     }
 
   }
