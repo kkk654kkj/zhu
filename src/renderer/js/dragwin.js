@@ -16,6 +16,14 @@
  * 主进程；主进程不再轮询光标，每帧只在收到位移时 setBounds。用 setPointerCapture
  * 保证鼠标拖出窗口后仍持续收到事件。位移用同一坐标系内的差值，避免 DIP↔物理
  * 像素换算带来的绝对坐标偏差。
+ *
+ * v2.8.105 / v3.3.84（240Hz 屏拖动顿挫）：帧率实测（2560×1440@240Hz、125% 缩放）：
+ * 渲染层 rAF ≈ 234Hz，主进程每次 win.setBounds 平均 ~2ms、p99 4.6~5.8ms，而 240Hz
+ * 一帧预算只有 4.2ms —— 主进程偶尔一次 setBounds 超预算，这一帧的窗口位移就丢了，
+ * 实测 4s 内 rAF 间隔 p99 7.1ms、max 33ms（约 5 帧 >2 倍帧距），表现就是拖窗时间歇
+ * 性顿一下（暂停播放也一样，与内容/动画无关）。下发限到「距上次 >= 8ms」后（240Hz
+ * 正好隔一帧发一次 ≈120Hz，<=120Hz 屏幕单帧间隔 >=8.3ms 不受影响），主进程每步预算
+ * 翻倍到 8.3ms，实测位移间隔 p99 9.9ms、max 10.4ms（理想 8.33ms），顿挫消失。
  */
 
 ;(() => {
@@ -36,10 +44,25 @@
   let raf = 0
   let capturedEl = null
   let capturedId = null
+  // v2.8.105：相邻两次 dragMove 的最小间隔（ms）。240Hz 屏两帧 = 8.33ms，恰好通过。
+  const MIN_SEND_GAP_MS = 8
+  let lastSentAt = -1e9
+  let lastDx = NaN
+  let lastDy = NaN
 
-  const flush = () => {
+  const flush = (now) => {
     raf = 0
     if (!dragging) return
+    const t = typeof now === 'number' ? now : performance.now()
+    if (t - lastSentAt < MIN_SEND_GAP_MS) {
+      // 距上次下发还不到 8ms：等下一帧再发（240Hz 下就是隔一帧发一次）
+      raf = requestAnimationFrame(flush)
+      return
+    }
+    if (pendingDx === lastDx && pendingDy === lastDy) return
+    lastSentAt = t
+    lastDx = pendingDx
+    lastDy = pendingDy
     try { window.api.dragMove(pendingDx, pendingDy) } catch { /* 窗口已经在关 */ }
   }
 
@@ -69,6 +92,9 @@
       startY = e.screenY
       pendingDx = 0
       pendingDy = 0
+      lastSentAt = -1e9
+      lastDx = NaN
+      lastDy = NaN
       capturedEl = el
       capturedId = e.pointerId
       try { el.setPointerCapture(e.pointerId) } catch { /* 不支持则靠 window 事件兜底 */ }
@@ -83,7 +109,7 @@
     if (!dragging) return
     pendingDx = e.screenX - startX
     pendingDy = e.screenY - startY
-    // 每帧最多一发，避免高采样率鼠标打爆 IPC；与合成器节奏对齐
+    // 每帧最多排队一发，实际下发在 flush 里再按 8ms 限流（v2.8.105）
     if (!raf) raf = requestAnimationFrame(flush)
   }, true)
   window.addEventListener('pointerup', stop)

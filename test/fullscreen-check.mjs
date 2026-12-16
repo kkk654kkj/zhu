@@ -150,7 +150,8 @@ const fireWin = (type, ev) => {
 
 const ctx = vm.createContext({
   console, document, window, MutationObserver: MO, UI, sessionStorage,
-  requestAnimationFrame: (fn) => { fn(); return 1 },
+  performance,
+  requestAnimationFrame: (fn) => { fn(performance.now()); return 1 },
   cancelAnimationFrame: () => {},
   player: { seekRatio: (r) => calls.seekRatios.push(r) },
   audio: { duration: 200, currentTime: 0 },
