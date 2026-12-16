@@ -17,13 +17,17 @@
  * 保证鼠标拖出窗口后仍持续收到事件。位移用同一坐标系内的差值，避免 DIP↔物理
  * 像素换算带来的绝对坐标偏差。
  *
- * v2.8.105 / v3.3.84（240Hz 屏拖动顿挫）：帧率实测（2560×1440@240Hz、125% 缩放）：
- * 渲染层 rAF ≈ 234Hz，主进程每次 win.setBounds 平均 ~2ms、p99 4.6~5.8ms，而 240Hz
- * 一帧预算只有 4.2ms —— 主进程偶尔一次 setBounds 超预算，这一帧的窗口位移就丢了，
- * 实测 4s 内 rAF 间隔 p99 7.1ms、max 33ms（约 5 帧 >2 倍帧距），表现就是拖窗时间歇
- * 性顿一下（暂停播放也一样，与内容/动画无关）。下发限到「距上次 >= 8ms」后（240Hz
- * 正好隔一帧发一次 ≈120Hz，<=120Hz 屏幕单帧间隔 >=8.3ms 不受影响），主进程每步预算
- * 翻倍到 8.3ms，实测位移间隔 p99 9.9ms、max 10.4ms（理想 8.33ms），顿挫消失。
+ * v2.8.105 / v3.3.84 曾把下发改成「两次 >= 8ms」（240Hz 屏隔帧发 ≈120Hz）来给主进程
+ * 减负，但 240Hz 屏上窗口每两帧跳一次、跟着鼠标仍是 120Hz 节奏，用户仍看到掉帧。
+ *
+ * v2.8.106 / v3.3.85（真因）：问题不在 rAF 下发频率，而在主进程移动窗口的方式 ——
+ * 125% 缩放下 Electron 的 setBounds({x,y,width,height}) 每帧把窗口实际尺寸算成 ±2px
+ * 抖动（360 次移动里 226~254 次触发 resize 事件，渲染层整页重排 + ResizeObserver
+ * 全跑；setBounds 只传 x/y 会把宽撑成 2000，setPosition 连调尺寸持续变大），拖动时
+ * 内容/布局被反复重算，播放中（普通/全屏页）就表现为掉帧。现在主进程改用原生
+ * SetWindowPos(SWP_NOSIZE) 只改物理坐标（见 main.js win:drag-move）：尺寸不变、零
+ * resize，实测渲染层 rAF 在 240Hz 满帧下发（每帧一发）时 p99 4.5ms、0 帧 >8.4ms，
+ * 普通/全屏播放页都成立。所以这里恢复「每个 rAF 至多一发，最新位移合并下发」。
  */
 
 ;(() => {
@@ -44,23 +48,14 @@
   let raf = 0
   let capturedEl = null
   let capturedId = null
-  // v2.8.105：相邻两次 dragMove 的最小间隔（ms）。240Hz 屏两帧 = 8.33ms，恰好通过。
-  const MIN_SEND_GAP_MS = 8
-  let lastSentAt = -1e9
+  // v2.8.106：每帧对照上一次已发位移去重（指针停下不空发、位置没变不重发）。
   let lastDx = NaN
   let lastDy = NaN
 
-  const flush = (now) => {
+  const flush = () => {
     raf = 0
     if (!dragging) return
-    const t = typeof now === 'number' ? now : performance.now()
-    if (t - lastSentAt < MIN_SEND_GAP_MS) {
-      // 距上次下发还不到 8ms：等下一帧再发（240Hz 下就是隔一帧发一次）
-      raf = requestAnimationFrame(flush)
-      return
-    }
     if (pendingDx === lastDx && pendingDy === lastDy) return
-    lastSentAt = t
     lastDx = pendingDx
     lastDy = pendingDy
     try { window.api.dragMove(pendingDx, pendingDy) } catch { /* 窗口已经在关 */ }
@@ -92,7 +87,6 @@
       startY = e.screenY
       pendingDx = 0
       pendingDy = 0
-      lastSentAt = -1e9
       lastDx = NaN
       lastDy = NaN
       capturedEl = el
@@ -109,7 +103,7 @@
     if (!dragging) return
     pendingDx = e.screenX - startX
     pendingDy = e.screenY - startY
-    // 每帧最多排队一发，实际下发在 flush 里再按 8ms 限流（v2.8.105）
+    // 每帧最多一发，合并到合成器帧边界（v2.8.106：主进程原生移动后可满帧下发）
     if (!raf) raf = requestAnimationFrame(flush)
   }, true)
   window.addEventListener('pointerup', stop)

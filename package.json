@@ -1,6 +1,6 @@
 {
   "name": "lx-player",
-  "version": "2.8.105",
+  "version": "2.8.106",
   "description": "猪专属播放器（本地音乐播放器，参考洛雪音乐助手）",
   "main": "src/main/main.js",
   "author": "local",
@@ -10,6 +10,7 @@
     "dev": "electron . --dev"
   },
   "dependencies": {
+    "koffi": "^3.5.0",
     "music-metadata": "^11.9.0",
     "pinyin-pro": "^3.29.5",
     "sherpa-onnx-node": "2.0.3"

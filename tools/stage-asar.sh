@@ -123,7 +123,7 @@ const list = r.stdout.replace(/\\/g, "/");
 const miss = need.split(",").filter((f) => !list.includes(f.replace(/^\/+/, "")));
 if (miss.length) { console.error("!! asar 内缺文件: " + miss.join(", ")); process.exit(1); }
 console.log("   asar 内条目自检通过");
-' "$ASAR" "$OUT" "package.json,src/main/main.js,node_modules/music-metadata,src/assets/voice/asr-stream/encoder.int8.onnx,src/assets/voice/asr-stream/decoder.onnx,src/assets/voice/asr-stream/joiner.int8.onnx,src/assets/voice/asr-stream/tokens.txt,src/assets/voice/speaker/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx,src/assets/voice/intent/intent-model.json"
+' "$ASAR" "$OUT" "package.json,src/main/main.js,node_modules/music-metadata,src/assets/voice/asr-stream/encoder.int8.onnx,src/assets/voice/asr-stream/decoder.onnx,src/assets/voice/asr-stream/joiner.int8.onnx,src/assets/voice/asr-stream/tokens.txt,src/assets/voice/speaker/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx,src/assets/voice/intent/intent-model.json,node_modules/koffi,node_modules/@koromix/koffi-win32-x64/win32_x64/koffi.node"
 
 SIZE="$(stat -c %s "$OUT" 2>/dev/null || wc -c < "$OUT")"
 echo "== done: $OUT ($SIZE bytes, from $REF@$SHORT) =="

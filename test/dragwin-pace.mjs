@@ -1,10 +1,12 @@
 'use strict'
 /**
- * 拖动下发限流单测 · v2.8.105 / v3.3.84
+ * 拖动下发单测 · v2.8.106 / v3.3.85
  *
- * 背景（2560×1440@240Hz + 125% 缩放实测）：rAF ≈234Hz，主进程 win.setBounds 平均 ~2ms、
- * p99 4.6~5.8ms，超过 240Hz 一帧 4.2ms 预算 → 偶发丢帧，拖窗时顿一下。
- * dragwin.js 改为两次 dragMove 至少间隔 8ms：240Hz 屏隔帧发（≈120Hz），<=120Hz 屏照常每帧发。
+ * 背景（2560×1440@240Hz + 125% 缩放实测）：v2.8.105 曾把下发限到 8ms（≈120Hz）给主进程减负，
+ * 但 240Hz 屏上窗口每两帧才跳一次仍显得掉帧。真因是主进程 setBounds 每帧把窗口尺寸算抖
+ * （±2px，360 次移动 226~254 次触发 resize 事件，渲染层反复重排）→ v2.8.106 改成原生
+ * SetWindowPos(SWP_NOSIZE) 只改物理坐标，主进程单次 ~1.3ms、零渲染层 resize，于是渲染层
+ * 恢复「每个 rAF 至多一发」：每帧合并最新位移、位置没变不重发、松手取消排队帧。
  *
  * 假 DOM + 假 rAF 调度器（虚拟时钟），把 dragwin.js 原样放进 vm 跑。
  * 用法：node test/dragwin-pace.mjs
@@ -75,7 +77,7 @@ function makeHarness() {
   return { calls, down, move, up, frame, pending: () => rafQ.size, now: (t) => { now = t }, bodyClasses }
 }
 
-/* 1) 240Hz：隔帧下发（≈120Hz），间隔稳定 ≥8ms */
+/* 1) 240Hz：指针每帧都在动 → 每帧下发一次（不再隔帧） */
 {
   const h = makeHarness()
   const FRAME = 1000 / 240
@@ -85,38 +87,32 @@ function makeHarness() {
     h.frame(i * FRAME)
   }
   const gaps = h.calls.moves.slice(1).map((m, i) => +(m[2] - h.calls.moves[i][2]).toFixed(3))
-  ok('240Hz 屏：120 帧只发 60 次（隔帧发，≈120Hz）', h.calls.moves.length === 60, String(h.calls.moves.length))
-  ok('每次下发间隔 >= 8ms 且稳定（8.33ms）',
-    gaps.length === 59 && gaps.every((g) => g >= 8 && g <= 8.4), JSON.stringify([Math.min(...gaps), Math.max(...gaps)]))
-  ok('每次发的是最新 pending 位移（跳过的那帧不丢位移）',
-    h.calls.moves.every((m, i) => m[0] === (2 * i + 1) * 3 && m[1] === 2 * i + 1), JSON.stringify(h.calls.moves.slice(0, 3)))
+  ok('240Hz 屏：120 帧发 120 次（每帧一发，≈240Hz 跟手）', h.calls.moves.length === 120, String(h.calls.moves.length))
+  ok('每次下发间隔为 1 帧（4.167ms）不跳帧',
+    gaps.length === 119 && gaps.every((g) => Math.abs(g - FRAME) < 0.05), JSON.stringify([Math.min(...gaps), Math.max(...gaps)]))
+  ok('每次发的是最新 pending 位移',
+    h.calls.moves.every((m, i) => m[0] === (i + 1) * 3 && m[1] === i + 1), JSON.stringify(h.calls.moves.slice(0, 3)))
   h.up()
   ok('松手收尾：dragEnd 一次且清掉拖动状态类', h.calls.end === 1 && !h.bodyClasses.has('win-dragging'))
 }
 
-/* 2) 60Hz 屏：单帧间隔 16.7ms >= 8ms，不受限流影响，每帧照发 */
-{
+/* 2) 60Hz / 120Hz 屏：同样每帧一发 */
+for (const [hz, FRAME] of [[60, 1000 / 60], [120, 1000 / 120]]) {
   const h = makeHarness()
-  const FRAME = 1000 / 60
   h.down(0, 0)
-  for (let i = 1; i <= 40; i++) {
-    h.move(i * 4, i)
-    h.frame(i * FRAME)
-  }
-  ok('60Hz 屏：40 帧照发 40 次（不受限流影响）', h.calls.moves.length === 40, String(h.calls.moves.length))
+  for (let i = 1; i <= 30; i++) { h.move(i * 4, i); h.frame(i * FRAME) }
+  ok(`${hz}Hz 屏：30 帧照发 30 次`, h.calls.moves.length === 30, String(h.calls.moves.length))
   h.up()
 }
 
-/* 3) 120Hz 屏：单帧 8.33ms >= 8ms，每帧发 */
+/* 3) 同一帧内多次 pointermove：合并为 rAF 边界一发（发最新值） */
 {
   const h = makeHarness()
-  const FRAME = 1000 / 120
+  const FRAME = 1000 / 240
   h.down(0, 0)
-  for (let i = 1; i <= 30; i++) {
-    h.move(i * 5, i * 2)
-    h.frame(i * FRAME)
-  }
-  ok('120Hz 屏：30 帧照发 30 次', h.calls.moves.length === 30, String(h.calls.moves.length))
+  h.move(2, 1); h.move(5, 2); h.move(9, 4)
+  h.frame(FRAME)
+  ok('一帧内多次移动：只发 1 次且是最新位移', h.calls.moves.length === 1 && h.calls.moves[0][0] === 9 && h.calls.moves[0][1] === 4, JSON.stringify(h.calls.moves))
   h.up()
 }
 
@@ -125,12 +121,12 @@ function makeHarness() {
   const h = makeHarness()
   const FRAME = 1000 / 240
   h.down(0, 0)
-  h.move(10, 5); h.frame(1 * FRAME)         // 发一次 (10,5)
+  h.move(10, 5); h.frame(1 * FRAME)   // 发一次 (10,5)
   const sent = h.calls.moves.length
   h.frame(2 * FRAME); h.frame(3 * FRAME); h.frame(4 * FRAME) // 无 pointermove
   ok('指针不动：后续帧不再下发、不空转 rAF',
     h.calls.moves.length === sent && h.pending() === 0, JSON.stringify({ sent, now: h.calls.moves.length, pending: h.pending() }))
-  // 指针回到已发过的同一位置（≥8ms 后）：flush 应识别为无变化直接返回，不再排 rAF
+  // 指针回到已发过的同一位置：flush 识别为无变化直接返回，不再排 rAF
   h.now(20)
   h.move(10, 5)
   h.frame(21)
@@ -139,31 +135,29 @@ function makeHarness() {
   h.up()
 }
 
-/* 5) 限流等待中松手：取消排队的 rAF，松手后不再下发 */
+/* 5) 排队帧未执行前松手：取消排队的 rAF，松手后零下发 */
 {
   const h = makeHarness()
   const FRAME = 1000 / 240
   h.down(0, 0)
-  h.move(6, 3); h.frame(1 * FRAME)   // 发
-  h.move(12, 6); h.frame(2 * FRAME)  // 距上次 4.17ms → 跳过并重排 rAF
-  const during = h.calls.moves.length
+  h.move(6, 3)
   const pend = h.pending()
   h.up()
-  h.frame(3 * FRAME); h.frame(4 * FRAME); h.frame(5 * FRAME)
-  ok('限流等待中松手：取消 rAF，松手后零下发',
-    during === 1 && pend === 1 && h.calls.moves.length === during && h.calls.end === 1 && h.pending() === 0,
-    JSON.stringify({ during, pend, after: h.calls.moves.length, pending: h.pending() }))
+  h.frame(1 * FRAME); h.frame(2 * FRAME)
+  ok('排队帧未执行前松手：取消 rAF，松手后零下发',
+    pend === 1 && h.calls.moves.length === 0 && h.calls.end === 1 && h.pending() === 0,
+    JSON.stringify({ pend, moves: h.calls.moves.length, pending: h.pending() }))
 }
 
-/* 6) 新一轮拖动重置限流基线：松手后马上再按，第一帧立即下发 */
+/* 6) 新一轮拖动重置去重基线：松手后马上再拖，第一帧同位移也能立即下发 */
 {
   const h = makeHarness()
   const FRAME = 1000 / 240
   h.down(0, 0)
-  h.move(8, 4); h.frame(1 * FRAME)   // 发
+  h.move(8, 4); h.frame(1 * FRAME)
   h.up()
   h.down(100, 100)
-  h.move(108, 104); h.frame(1.5 * FRAME) // 距上次仅 2.08ms，但属于新拖动 → 应发
+  h.move(108, 104); h.frame(1.5 * FRAME)
   ok('新拖动重置基线：按下后第一帧立即下发',
     h.calls.moves.length === 2 && h.calls.moves[1][0] === 8 && h.calls.moves[1][1] === 4, JSON.stringify(h.calls.moves))
   h.up()
