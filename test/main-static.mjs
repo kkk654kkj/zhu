@@ -270,6 +270,10 @@ function main() {
   ok('渲染层 pointermove + rAF 节流 + 指针捕获驱动拖动',
     /pointermove/.test(dragSrc) && /requestAnimationFrame\(/.test(dragSrc) &&
     /setPointerCapture/.test(dragSrc) && /dragMove\(pendingDx, pendingDy\)/.test(dragSrc))
+  ok('拖动下发限到 ≥8ms（240Hz 屏隔帧发；主进程 setBounds p99 > 4.2ms 预算）',
+    /MIN_SEND_GAP_MS\s*=\s*8\b/.test(dragSrc) &&
+    /t - lastSentAt < MIN_SEND_GAP_MS/.test(dragSrc) &&
+    /lastSentAt = -1e9/.test(dragSrc))
   ok('拖动态保留全屏页封面模糊层（v2.8.38：#fsView 成拖动源后不能关 filter）',
     !/body\.win-dragging\s+#fsView::before/.test(appCss) &&
     /#fsView::before\s*\{[\s\S]{0,300}?filter:\s*blur\(/.test(appCss) &&

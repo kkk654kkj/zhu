@@ -1,6 +1,6 @@
 {
   "name": "lx-player",
-  "version": "3.3.83",
+  "version": "3.3.84",
   "description": "猪专属播放器·联网版（在线音源播放器，基于猪专属播放器本地版）",
   "main": "src/main/main.js",
   "author": "local",
