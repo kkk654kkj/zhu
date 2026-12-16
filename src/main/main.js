@@ -2470,9 +2470,41 @@ function accentFromImage(img) {
 let windowDragOrigin = null
 let windowDragBase = null
 let windowDragLast = null
+let windowDragNative = null
 function stopWindowDrag() {
   windowDragBase = null
   windowDragLast = null
+  windowDragNative = null
+}
+
+/* v3.3.85：原生 SetWindowPos 移动窗口（koffi → user32），与本地版 v2.8.106 同源。
+   为什么弃用 Electron 的 setBounds / setPosition（125% 缩放 + 2560×1440@240Hz 实测）：
+   - setBounds 带 width/height：DIP↔物理取整让窗口实际尺寸在 1280×800 / 1282×802 之间抖，
+     360 次移动里 226~254 次触发 resize 事件 → 渲染层整页重排 + ResizeObserver 全跑，
+     播放中（普通 / 全屏页）拖动就掉帧；拖完尺寸还会累积漂移。
+   - setBounds 只传 x/y：宽度被撑成 2000。
+   - setPosition 连续调用尺寸持续变大（基准 1280×800 → 1762×1292），resize 同样每次触发。
+   直接 SetWindowPos(SWP_NOSIZE) 只改物理坐标：尺寸一像素不动、渲染层零 resize，精度到
+   1 物理像素。koffi / user32 不可用或调用失败时回退旧的 setBounds（行为不变）。 */
+let __nativeWin = null
+function __getNativeWin() {
+  if (__nativeWin) return __nativeWin
+  try {
+    const koffi = require('koffi')
+    const u32 = koffi.load('user32.dll')
+    koffi.struct('LXRECT', { left: 'long', top: 'long', right: 'long', bottom: 'long' })
+    __nativeWin = {
+      setWindowPos: u32.func('bool __stdcall SetWindowPos(intptr_t hWnd, intptr_t hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags)'),
+      getWindowRect: u32.func('bool __stdcall GetWindowRect(intptr_t hWnd, _Out_ LXRECT *rc)')
+    }
+  } catch (err) {
+    try { logLine('[drag] koffi / user32 不可用，拖动回退 Electron setBounds: ' + ((err && err.message) || err)) } catch {}
+    __nativeWin = { fail: true }
+  }
+  return __nativeWin
+}
+function __winHwnd() {
+  try { return Number(win.getNativeWindowHandle().readBigUInt64LE(0)) } catch { return 0 }
 }
 
 /** 窗口控制：最小化 / 最大化 / 关闭 / 迷你模式 */
@@ -2509,6 +2541,20 @@ function registerWindowIpc() {
     windowDragOrigin = { width: b0.width, height: b0.height }
     windowDragBase = { x: b0.x, y: b0.y }
     windowDragLast = null
+    windowDragNative = null
+    if (process.platform === 'win32') {
+      const nat = __getNativeWin()
+      if (nat && !nat.fail) {
+        const hwnd = __winHwnd()
+        const rc = { left: 0, top: 0, right: 0, bottom: 0 }
+        try {
+          if (hwnd && nat.getWindowRect(hwnd, rc)) {
+            const pw = rc.right - rc.left, ph = rc.bottom - rc.top
+            windowDragNative = { hwnd, left: rc.left, top: rc.top, scale: b0.width > 0 ? pw / b0.width : 1, w: pw, h: ph, lastPx: NaN, lastPy: NaN }
+          }
+        } catch { windowDragNative = null }
+      }
+    }
   })
   /* v2.8.32：改事件驱动。v2.8.27 的 16ms 定时器轮询 cursor 实测只有
      34.6fps（60 次光标移动仅 34 次窗口更新），且每帧 screen.getCursorScreenPoint()
@@ -2527,13 +2573,40 @@ function registerWindowIpc() {
     // 位移没变就不调 setBounds —— 每次调用都要过一遍 DIP↔物理换算
     if (windowDragLast && x === windowDragLast.x && y === windowDragLast.y) return
     windowDragLast = { x, y }
-    // 必须显式带 width/height：125% 缩放下只传 x/y 会累积尺寸漂移（v2.8.27）
+    // v3.3.85：原生路径只改物理坐标（SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE = 0x15），
+    // 不再把 width/height 交给 Electron 做 DIP↔物理换算（那会每帧把尺寸算抖）。
+    if (windowDragNative) {
+      const n = windowDragNative
+      const px = n.left + Math.round(dx * n.scale)
+      const py = n.top + Math.round(dy * n.scale)
+      if (px === n.lastPx && py === n.lastPy) return
+      n.lastPx = px
+      n.lastPy = py
+      let ok = false
+      try { ok = !!__getNativeWin().setWindowPos(n.hwnd, 0, px, py, 0, 0, 0x0001 | 0x0004 | 0x0010) } catch { ok = false }
+      if (ok) return
+      windowDragNative = null
+    }
+    // 回退：koffi/user32 不可用或调用失败时保留旧行为
     win.setBounds({ x, y, width: windowDragOrigin.width, height: windowDragOrigin.height })
   })
   ipcMain.on('win:drag-end', () => {
+    const nat = windowDragNative
     stopWindowDrag()
-    // 拖动过程中难免累积一两个像素的舍入误差，松手后把尺寸拨回起始值
+    windowDragNative = null
     if (!win || win.isDestroyed() || !windowDragOrigin) return
+    if (nat) {
+      // 原生路径正常尺寸一像素不变；若中途被系统 / DPI 事件改了尺寸，用物理像素拨回
+      try {
+        const u32 = __getNativeWin()
+        const rc = { left: 0, top: 0, right: 0, bottom: 0 }
+        if (u32 && !u32.fail && u32.getWindowRect(nat.hwnd, rc) && (rc.right - rc.left !== nat.w || rc.bottom - rc.top !== nat.h)) {
+          u32.setWindowPos(nat.hwnd, 0, rc.left, rc.top, nat.w, nat.h, 0x0002 | 0x0004 | 0x0010)
+        }
+      } catch { /* 忽略 */ }
+      return
+    }
+    // 回退路径：拖动过程中难免累积一两个像素的舍入误差，松手后把尺寸拨回起始值
     const b = win.getBounds()
     if (b.width !== windowDragOrigin.width || b.height !== windowDragOrigin.height) {
       win.setBounds({ x: b.x, y: b.y, width: windowDragOrigin.width, height: windowDragOrigin.height })

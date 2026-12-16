@@ -254,10 +254,20 @@ function main() {
   ok('拖动改事件驱动，不再用 setInterval 轮询光标（16ms 定时器实测仅 34.6fps）',
     !/windowDragTimer\s*=\s*setInterval/.test(mainSrc) &&
     !/win:drag-start[\s\S]{0,1200}?setInterval/.test(mainSrc))
-  ok('drag-move 用 setBounds 且显式带 width/height（防 125% 缩放下尺寸漂移）',
-    /win:drag-move[\s\S]{0,700}?win\.setBounds\(\{\s*x[^}]*width:\s*windowDragOrigin\.width/.test(mainSrc))
+  ok('drag-move 走原生 SetWindowPos(SWP_NOSIZE) 只改物理坐标（125% 缩放不再尺寸抖动 / resize 风暴）',
+    /require\('koffi'\)/.test(mainSrc) && /koffi\.load\('user32\.dll'\)/.test(mainSrc) &&
+    /SetWindowPos\(intptr_t hWnd, intptr_t hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags\)/.test(mainSrc) &&
+    /getNativeWindowHandle\(\)/.test(mainSrc) &&
+    /setWindowPos\(n\.hwnd, 0, px, py, 0, 0, 0x0001 \| 0x0004 \| 0x0010\)/.test(mainSrc) &&
+    !/setPosition\(x, y\)/.test(mainSrc))
+  ok('原生移动不可用 / 调用失败时回退旧 setBounds（显式带 width/height）',
+    /win\.setBounds\(\{ x, y, width: windowDragOrigin\.width, height: windowDragOrigin\.height \}\)/.test(mainSrc) &&
+    /if \(windowDragNative\) \{[\s\S]{0,700}?windowDragNative = null\n    \}/.test(mainSrc))
+  ok('原生路径拖完按物理像素校验尺寸、不做 Electron setBounds 校正（防尺寸漂移累积）',
+    /if \(nat\) \{[\s\S]{0,520}?return\n    \}\n    \/\/ 回退路径/.test(mainSrc) &&
+    /0x0002 \| 0x0004 \| 0x0010/.test(mainSrc))
   ok('拖动松手把尺寸拨回起始值',
-    /win:drag-end[\s\S]{0,600}?windowDragOrigin\.width/.test(mainSrc))
+    /win:drag-end[\s\S]{0,1600}?windowDragOrigin\.width/.test(mainSrc))
   const preloadSrc = read('src/main/preload.js')
   ok('preload 暴露 dragStart / dragMove / dragEnd',
     /dragStart:\s*\(\)\s*=>\s*ipcRenderer\.send\('win:drag-start'\)/.test(preloadSrc) &&
@@ -270,10 +280,9 @@ function main() {
   ok('渲染层 pointermove + rAF 节流 + 指针捕获驱动拖动',
     /pointermove/.test(dragSrc) && /requestAnimationFrame\(/.test(dragSrc) &&
     /setPointerCapture/.test(dragSrc) && /dragMove\(pendingDx, pendingDy\)/.test(dragSrc))
-  ok('拖动下发限到 ≥8ms（240Hz 屏隔帧发；主进程 setBounds p99 > 4.2ms 预算）',
-    /MIN_SEND_GAP_MS\s*=\s*8\b/.test(dragSrc) &&
-    /t - lastSentAt < MIN_SEND_GAP_MS/.test(dragSrc) &&
-    /lastSentAt = -1e9/.test(dragSrc))
+  ok('拖动渲染层恢复每帧一发（合并最新位移、去重未变位移；不再 8ms 限流）',
+    /pendingDx === lastDx && pendingDy === lastDy/.test(dragSrc) &&
+    /lastDx = NaN/.test(dragSrc) && !/MIN_SEND_GAP_MS/.test(dragSrc))
   ok('拖动态保留全屏页封面模糊层（v2.8.38：#fsView 成拖动源后不能关 filter）',
     !/body\.win-dragging\s+#fsView::before/.test(appCss) &&
     /#fsView::before\s*\{[\s\S]{0,300}?filter:\s*blur\(/.test(appCss) &&

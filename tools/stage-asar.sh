@@ -106,7 +106,7 @@ echo "== asar pack =="
 mkdir -p "$(dirname "$OUT")"
 # 不先删旧包：asar pack 本身会覆盖。某些环境（沙箱/安全软件）对「删除文件」有额外拦截，
 # 保留旧包让 pack 直接覆盖，少一步可失败的写操作。
-node "$ASAR" pack "$STAGE" "$OUT"
+node "$ASAR" pack "$STAGE" "$OUT" --unpack "*.{node,dll}"
 
 # 自检：入口与依赖真在包里，别等换装完才发现打了个空壳
 node -e '
@@ -119,7 +119,7 @@ const list = r.stdout.replace(/\\/g, "/");
 const miss = need.split(",").filter((f) => !list.includes(f.replace(/^\/+/, "")));
 if (miss.length) { console.error("!! asar 内缺文件: " + miss.join(", ")); process.exit(1); }
 console.log("   asar 内条目自检通过");
-' "$ASAR" "$OUT" "package.json,src/main/main.js,node_modules/music-metadata"
+' "$ASAR" "$OUT" "package.json,src/main/main.js,node_modules/music-metadata,node_modules/koffi,node_modules/@koromix/koffi-win32-x64/win32_x64/koffi.node"
 
 SIZE="$(stat -c %s "$OUT" 2>/dev/null || wc -c < "$OUT")"
 echo "== done: $OUT ($SIZE bytes, from $REF@$SHORT) =="
