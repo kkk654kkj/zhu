@@ -268,6 +268,14 @@ function main() {
     /0x0002 \| 0x0004 \| 0x0010/.test(mainSrc))
   ok('拖动松手把尺寸拨回起始值',
     /win:drag-end[\s\S]{0,1600}?windowDragOrigin\.width/.test(mainSrc))
+  /* v3.3.86：与本地版 v2.8.107 同源的拖动优先级闸门（联网版无本地语音引擎，
+     闸门状态保持同步，避免两版拖动实现漂移；本地版用它挡住 67% 单核的语音解码）。 */
+  ok('v3.3.86 拖动优先级闸门状态与本地版同源',
+    /require\('\.\/drag-voice-gate'\)/.test(mainSrc) &&
+    /new DragVoiceGate\(\)/.test(mainSrc) &&
+    /voiceDragGate\.begin\(\)/.test(mainSrc) &&
+    /voiceDragGate\.end\(\)/.test(mainSrc) &&
+    fs.existsSync(path.join(ROOT, 'src/main/drag-voice-gate.js')))
   const preloadSrc = read('src/main/preload.js')
   ok('preload 暴露 dragStart / dragMove / dragEnd',
     /dragStart:\s*\(\)\s*=>\s*ipcRenderer\.send\('win:drag-start'\)/.test(preloadSrc) &&
@@ -1550,6 +1558,10 @@ function main() {
         /dlyricCfg\(\{ fontSize: probe \}\)/.test(smk83) &&
         /dlyricCfg\(\{ fontSize: before \}\)/.test(smk83) &&
         /v\.after === v\.before/.test(smk83))
+
+      const vdgRun = spawnSync(process.execPath, ['test/drag-voice-gate.mjs'], { cwd: ROOT, encoding: 'utf8' })
+      ok('v3.3.86 拖动优先级闸门运行时单测 drag-voice-gate（6 项，与本地版同源）',
+        vdgRun.status === 0, (vdgRun.stdout || '').trim().split('\n').slice(-1)[0])
     }
 
   }

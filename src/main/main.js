@@ -27,6 +27,10 @@ const HTTPU = require('./http-util')     // v3.3.66：上游头过滤 + 内网�
 const DC = require('./dircache')
 const SP = require('./streamproxy')
 const WATCHP = require('./watch-plan')   // v3.3.78：监视防抖与「只重扫变化子目录」的策略（纯函数）
+// v3.3.86：与主进程拖动优先级同源的闸门基础设施（联网版无本地语音引擎，
+// 当前无 PCM 需让位；保留共享模块 + 拖动状态，避免两版拖动实现漂移）
+const { DragVoiceGate } = require('./drag-voice-gate')
+const voiceDragGate = new DragVoiceGate()
 
 const isDev = process.argv.includes('--dev')
 /** v3.3.29 后台守卫：测试/成品实测实例绝不显示窗口、绝不抢前台焦点。
@@ -2475,6 +2479,7 @@ function stopWindowDrag() {
   windowDragBase = null
   windowDragLast = null
   windowDragNative = null
+  voiceDragGate.end()   // v3.3.86：与主版同步的拖动状态闸门
 }
 
 /* v3.3.85：原生 SetWindowPos 移动窗口（koffi → user32），与本地版 v2.8.106 同源。
@@ -2542,6 +2547,7 @@ function registerWindowIpc() {
     windowDragBase = { x: b0.x, y: b0.y }
     windowDragLast = null
     windowDragNative = null
+    voiceDragGate.begin()   // v3.3.86：拖动优先级闸门（联网版无语音 PCM，仅维持状态同步）
     if (process.platform === 'win32') {
       const nat = __getNativeWin()
       if (nat && !nat.fail) {
