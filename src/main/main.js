@@ -26,6 +26,9 @@ const WATCHP = require('./watch-plan')   // v3.3.78：监视防抖与「只重�
 const VOICE = require('./voice-engine')
 const VOICEW = require('./voice-window')
 const VOICEP = require('./voice-playback')
+// v2.8.107：拖动优先级闸门——拖动期间语音同步解码让位给窗口移动（详见 drag-voice-gate.js）
+const { DragVoiceGate } = require('./drag-voice-gate')
+const voiceDragGate = new DragVoiceGate()
 
 const isDev = process.argv.includes('--dev')
 /** v3.3.29 后台守卫：测试/成品实测实例绝不显示窗口、绝不抢前台焦点。
@@ -1807,6 +1810,29 @@ function stopWindowDrag() {
   windowDragBase = null
   windowDragLast = null
   windowDragNative = null
+  voiceDragGate.end()
+}
+
+/** v2.8.107：松手后把拖动期间暂存的 PCM 逐块补喂（每个宏任务一块，
+    不在一帧里解码完 24 块再造成一次长卡顿）。 */
+let drainingVoiceDrag = false
+let voiceDragSafety = null
+function drainVoiceDragFeed() {
+  if (voiceDragSafety) { clearTimeout(voiceDragSafety); voiceDragSafety = null }
+  if (drainingVoiceDrag) return
+  drainingVoiceDrag = true
+  const step = () => {
+    const item = voiceDragGate.take()
+    if (!item) { drainingVoiceDrag = false; return }
+    try {
+      if (voiceEngine) voiceEngine.feed(item.samples, item.sampleRate)
+      voiceDragGate.flushed++
+    } catch (err) {
+      try { logLine('[voice] 拖动补喂失败: ' + ((err && err.message) || err)) } catch {}
+    }
+    setTimeout(step, 0)
+  }
+  setTimeout(step, 0)
 }
 
 /* v2.8.106：原生 SetWindowPos 移动窗口（koffi → user32）。
@@ -1874,6 +1900,16 @@ function registerWindowIpc() {
     windowDragBase = { x: b0.x, y: b0.y }
     windowDragLast = null
     windowDragNative = null
+    voiceDragGate.begin()   // v2.8.107：拖动期间语音解码让位，PCM 暂存到松手后补喂
+    // 兜底：drag-end 因窗口销毁/卡死没送到时，15s 后自动解除闸门，语音不能永久停摆
+    if (voiceDragSafety) clearTimeout(voiceDragSafety)
+    voiceDragSafety = setTimeout(() => {
+      if (!voiceDragGate.dragging) return
+      voiceDragGate.end()
+      voiceDragGate.reset()   // 兜底：清掉陈旧音频，不与正常松手补喂重复
+      drainVoiceDragFeed()
+    }, 15000)
+    voiceDragSafety.unref?.()
     if (process.platform === 'win32') {
       const nat = __getNativeWin()
       if (nat && !nat.fail) {
@@ -1923,6 +1959,7 @@ function registerWindowIpc() {
   ipcMain.on('win:drag-end', () => {
     const nat = windowDragNative
     stopWindowDrag()
+    drainVoiceDragFeed()   // v2.8.107：松手后补喂拖动期间暂存的语音
     windowDragNative = null
     if (!win || win.isDestroyed() || !windowDragOrigin) return
     if (nat) {
@@ -2004,6 +2041,14 @@ function registerDlyricIpc() {
   /* ---- v2.8.65：离线语音（本地版专用） ---- */
   ipcMain.on('voice:feed', (e, payload) => {
     if (!voiceEngine || !payload) return
+    /* v2.8.107：拖动掉帧根因——语音 IPC 同步解码实测占主进程单核 67%
+       （3 秒喂 89 块耗 2015ms CPU，空闲仅 31ms），与 win:drag-move →
+       SetWindowPos 抢主进程事件循环。拖动期间不解码，PCM 暂存；松手后
+       由 drainVoiceDragFeed 逐块补喂，识别照常、拖动不再被顶帧。 */
+    if (voiceDragGate.shouldDefer()) {
+      voiceDragGate.offer(payload)
+      return
+    }
     voiceEngine.feed(payload.samples, payload.sampleRate)
   })
   // 主窗口上报播放展示快照；只认主窗口，且由白名单函数过滤字段。

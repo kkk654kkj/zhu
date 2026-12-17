@@ -274,6 +274,22 @@ function main() {
     /0x0002 \| 0x0004 \| 0x0010/.test(mainSrc))
   ok('拖动松手把尺寸拨回起始值',
     /win:drag-end[\s\S]{0,1600}?windowDragOrigin\.width/.test(mainSrc))
+  /* v2.8.107：拖动掉帧根因——voice:feed 同步解码占主进程 67% 单核，与
+     win:drag-move → SetWindowPos 抢事件循环。闸门必须在拖动期间挡住解码，
+     松手后逐块补喂；旧代码没有这些调用，本哨兵会红。 */
+  ok('v2.8.107 拖动期间语音解码让位（voice:feed 经闸门、松手补喂、15s 兜底解除）',
+    /require\('\.\/drag-voice-gate'\)/.test(mainSrc) &&
+    /new DragVoiceGate\(\)/.test(mainSrc) &&
+    /voiceDragGate\.begin\(\)/.test(mainSrc) &&
+    /voiceDragGate\.shouldDefer\(\)/.test(mainSrc) &&
+    /voiceDragGate\.offer\(payload\)/.test(mainSrc) &&
+    /voiceDragGate\.end\(\)/.test(mainSrc) &&
+    /drainVoiceDragFeed\(\)/.test(mainSrc) &&
+    /voiceDragGate\.take\(\)/.test(mainSrc) &&
+    /}, 15000\)/.test(mainSrc))
+    const vdgRun = spawnSync(process.execPath, ['test/drag-voice-gate.mjs'], { cwd: ROOT, encoding: 'utf8' })
+    ok('v2.8.107 拖动语音闸门运行时单测 drag-voice-gate（6 项：让位 / 容量 / FIFO 补喂 / 兜底）',
+      vdgRun.status === 0, (vdgRun.stdout || '').trim().split('\n').slice(-1)[0])
   const preloadSrc = read('src/main/preload.js')
   ok('preload 暴露 dragStart / dragMove / dragEnd',
     /dragStart:\s*\(\)\s*=>\s*ipcRenderer\.send\('win:drag-start'\)/.test(preloadSrc) &&
