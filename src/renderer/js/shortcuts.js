@@ -20,6 +20,7 @@ function bindGlobalKeys() {
     // v3.3.63：按住不放会以 ~30Hz 重复触发。空格会在播放/暂停之间来回切（松开后
     // 是哪个状态取决于次数奇偶），音量键一口气打到 0 或 100，都是可感知的怪现象。
     if (e.repeat) return
+    if (e.isComposing || e.defaultPrevented || e.altKey) return
     // v3.3.20：<select> 也算输入控件。以前只认 INPUT/TEXTAREA，
     // 焦点在「音质偏好」「缓存上限」下拉上时，↓ 被当成音量 -5%、空格被当成播放/暂停，
     // 两个下拉完全没法用键盘操作。
@@ -53,7 +54,7 @@ function bindGlobalKeys() {
       // v3.3.17：在线/专辑/文件夹视图没有「表格行」，而且 renderView 在这几个分支
       // 提前 return 不会更新 state.visible —— 以前会选中上一个本地视图的残留曲目，
       // 用户看不见却会真的被批量收藏/加入歌单。
-      if (state.view === 'online' || state.view === 'albums' || state.view === 'folders') return
+      if (state.view === 'online' || state.view === 'daily' || state.view === 'albums' || state.view === 'folders') return
       e.preventDefault()
       state.selected = new Set(state.visible.map((t) => t.id))
       state.selAnchor = 0
@@ -63,11 +64,12 @@ function bindGlobalKeys() {
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
       e.preventDefault()
-      document.getElementById('searchInput').focus()
-      document.getElementById('searchInput').select()
+      const input = document.getElementById(state.view === 'online' ? 'opInput' : 'searchInput')
+      input.focus()
+      input.select()
       return
     }
-    if (inInput) return
+    if (inInput || e.ctrlKey || e.metaKey) return
     // 焦点在按钮上时，空格应激活按钮本身；全局播放/暂停不能抢走这次按键
     if (e.code === 'Space' && e.target && e.target.closest && e.target.closest('button')) return
     switch (e.code) {

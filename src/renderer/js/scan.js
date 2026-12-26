@@ -86,7 +86,7 @@ async function doScan() {
       return
     }
     const tracks = await window.api.listTracks()
-    setTracks(tracks)
+    applyScannedTracks(tracks, res)
     updateNavCounts()
     renderView()
     UI.hideScan('scan')
@@ -112,6 +112,43 @@ async function doScan() {
   }
 }
 
+// 手动和后台扫描共用队列刷新逻辑。按旧下标映射，重复入队的同一对象也能保留位置。
+function applyScannedTracks(tracks, res) {
+  setTracks(tracks)
+  if (!player || !player.tracks.length) return
+  const incomplete = res && res.missingRoots && res.missingRoots.length
+  const kept = []
+  let index = -1
+  player.tracks.forEach((track, i) => {
+    if (i === player.index) index = kept.length
+    const fresh = state.byId.get(track.id)
+    if (fresh || track.online || incomplete) kept.push(fresh || track)
+  })
+
+  if (!kept.length) {
+    cancelSkipTimer()
+    player.clearQueue()
+    QT.resetPlaybackUi()
+    QT.persistQueue()
+    return
+  }
+  if (player.current && kept[index]?.id !== player.current.id) {
+    // 原曲已失效。选中后面第一首可用曲目，没有后继则停在末曲。
+    cancelSkipTimer()
+    player.setQueue(kept, Math.min(index, kept.length - 1), false)
+    return
+  }
+  const shortened = kept.length !== player.tracks.length
+  player.tracks = kept
+  player.index = index
+  if (shortened) player._buildShufflePool()
+  player.emit('queue-change', kept, index)
+  if (player.current) {
+    UI.renderNowPlaying(player.current, player.isPlaying)
+    updateMediaSession(player.current)
+  }
+}
+
 function onScanProgress(p) {
   if (p.phase === 'collect') { UI.updateScan({ phase: 'collect', done: 0, total: 0 }); return }
   UI.updateScan({
@@ -133,7 +170,7 @@ async function onScanDone(res) {
   // 否则分析了 5 分钟期间新增的歌永远不出现（只能手动再扫或重启）。
   if (state.analyzing) { state.scanDonePending = true; return }
   // 目录不可访问时主进程会跳过清理，这种 scan-done 不能动队列
-  if (res && res.skipped) return
+  if (res && (res.skipped || res.ok === false)) return
   // v3.3.78：监视扫描现在静默 1.2 秒就可能来一次，绝大多数是「扫了没变」
   // （事件来自封面/歌词/半截文件，曲库内容本身没动）。以前每次都整份 listTracks +
   // 重建视图，几千首的库白烧一次 IPC 和渲染。changed===false 就只刷诊断面板。
@@ -143,36 +180,7 @@ async function onScanDone(res) {
   }
   try {
     const tracks = await window.api.listTracks()
-    setTracks(tracks)
-    // 队列里已失效的曲目要剔除，否则点播放会指向不存在的文件。
-    // v3.3.7：在线曲目（id 形如 on:src:id）永远不在 byId 里，必须放行 ——
-    // 以前任何一次后台扫描都会把在线歌整批踢出队列、打断正在播的在线音乐
-    if (player && player.tracks.length) {
-      const curTrack = player.current
-      const kept = player.tracks.filter((t) => state.byId.has(t.id) || t.online)
-      if (kept.length !== player.tracks.length) {
-        // v3.3.13：用对象引用定位 —— 队列含重复 id 时 findIndex(id) 会指向错误副本
-        const idx = kept.indexOf(curTrack)
-        if (idx < 0) {
-          // 只有「当前曲确实被剔除」才重建队列（换曲、重排洗牌池）
-          cancelSkipTimer()
-          if (kept.length) player.setQueue(kept, Math.max(0, Math.min(player.index, kept.length - 1)), false)
-          else player.stop()
-        } else {
-          // 当前曲还在：直接换 tracks，不打断播放。
-          // v3.3.17：洗牌池里存的是**下标**，裁剪后所有下标都平移了 ——
-          // 不重建的话随机模式会指向错的歌（同一首连播、有的整轮不出现）。
-          // 第四轮 §4.4 #2：以前这里给的是「顺序下标」，随机模式整轮变顺序播放。
-          // 用 _buildShufflePool() 真正重洗，并保持 index 指向同一首歌。
-          // 同时用 byId 里的新对象替换旧引用，否则队列/播放条元数据与表格不一致。
-          const newIdx = kept.indexOf(curTrack)
-          player.tracks = kept.map((t) => state.byId.get(t.id) || t)
-          player.index = newIdx >= 0 ? newIdx : idx
-          player._buildShufflePool()
-          player.emit('queue-change', player.tracks, player.index)
-        }
-      }
-    }
+    applyScannedTracks(tracks, res)
     updateNavCounts()
     renderView()
     if (typeof Diag !== 'undefined' && Diag.isOpen()) Diag.loadFailures()

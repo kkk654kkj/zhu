@@ -17,7 +17,10 @@ class Player extends Emitter {
     this._fadeTimer = null
     this._fadeTimeout = null     // 淡出结束后执行 pause 的延时器（必须可取消，否则连点会自停）
     this._fadeDir = null         // 'in' | 'out'，淡入时目标跟随 this.volume
-    this._shuffleHistory = []
+    // 后端出错会自行暂停，不能拿 audio.paused 判断用户想不想继续播放。
+    this.wantsPlayback = false
+    this.playbackRevision = 0
+    this._failed = false
     this._shufflePool = []
     this._pendingSeek = null
     this._endingHandled = false
@@ -42,7 +45,7 @@ class Player extends Emitter {
       this._loadTimer = setTimeout(() => {
         this._loadTimer = null
         if (this._loadReady || !audio.src) return
-        this.emit('error', new Error('音频加载超时（上游无数据）'))
+        this._failLoad(new Error('音频加载超时（上游无数据）'))
       }, 20000)
     }
 
@@ -71,22 +74,33 @@ class Player extends Emitter {
       this._clearLoadWatchdog()
     })
     audio.addEventListener('progress', () => {
-      if (!this._loadReady) this._armLoadWatchdog()
+      if (!this._loadReady && !this._failed) this._armLoadWatchdog()
     })
     audio.addEventListener('play', () => this.emit('state-change', true))
     audio.addEventListener('pause', () => this.emit('state-change', false))
     audio.addEventListener('ended', () => this._onEnded())
     audio.addEventListener('error', () => {
-      this._clearLoadWatchdog()
-      this._setLoading(false)
       const err = audio.error
       console.error('[player] 音频错误:', err && err.code, err && err.message)
-      this.emit('error', err)
+      this._failLoad(err)
     })
+  }
+
+  _failLoad(err) {
+    if (this._failed || !this.current) return
+    this._failed = true
+    this._clearLoadWatchdog()
+    this._setLoading(false)
+    this.emit('error', err)
   }
 
   get current() {
     return this.index >= 0 ? this.tracks[this.index] || null : null
+  }
+
+  // 媒体尚未就绪时，后端位置仍为零。保存会话和切歌应使用等待生效的跳转位置。
+  get position() {
+    return this._pendingSeek ?? (this.audio.currentTime || 0)
   }
 
   get isPlaying() {
@@ -105,7 +119,6 @@ class Player extends Emitter {
   setQueue(tracks, startIndex = 0, autoplay = true, force = false) {
     const prevId = this.current ? this.current.id : null
     this.tracks = tracks.slice()
-    this._buildShufflePool()
 
     const target = this.tracks.length
       ? Math.max(0, Math.min(startIndex, this.tracks.length - 1))
@@ -113,6 +126,7 @@ class Player extends Emitter {
     const targetId = target >= 0 ? this.tracks[target].id : null
 
     this.index = target
+    this._buildShufflePool()
     this.emit('queue-change', this.tracks, this.index)
 
     if (target < 0) { this.stop(); return }
@@ -120,7 +134,7 @@ class Player extends Emitter {
     // （在线换源兜底就是这么被吞掉的：新地址从未 load，只对死链再 play 一次）
     if (!force && targetId === prevId && this.audio.src) {
       // 目标就是当前这首：不重新加载，只在需要时恢复播放
-      if (autoplay && this.audio.paused) this.play()
+      if (autoplay && (this.audio.paused || this._fadeTimeout || this._failed)) this.play()
       return
     }
     this._loadCurrent(autoplay)
@@ -130,7 +144,9 @@ class Player extends Emitter {
     if (!track) return
     if (next && this.index >= 0) {
       this.tracks.splice(this.index + 1, 0, track)
-      this._buildShufflePool()   // 插入会移动后续索引，重建池
+      // 原有洗牌顺序不变，显式指定的“下一首”也要在随机模式生效。
+      this._shufflePool = this._shufflePool.map(i => i > this.index ? i + 1 : i)
+      this._shufflePool.splice(this._shufflePool.indexOf(this.index) + 1, 0, this.index + 1)
       this.emit('queue-change', this.tracks, this.index)
     } else {
       this.tracks.push(track)
@@ -142,33 +158,36 @@ class Player extends Emitter {
   }
 
   removeFromQueue(index) {
-    if (index < 0 || index >= this.tracks.length) return
+    if (!Number.isInteger(index) || index < 0 || index >= this.tracks.length) return
     const wasCurrent = index === this.index
     this.tracks.splice(index, 1)
     if (index < this.index) this.index--
     else if (wasCurrent) this.index = Math.min(this.index, this.tracks.length - 1)
-    this._buildShufflePool()
+    if (wasCurrent) this._buildShufflePool()
+    else this._shufflePool = this._shufflePool.filter(i => i !== index).map(i => i > index ? i - 1 : i)
     this.emit('queue-change', this.tracks, this.index)
     if (wasCurrent) {
-      if (this.index >= 0) this._loadCurrent(this.isPlaying)
+      if (this.index >= 0) this._loadCurrent(this.wantsPlayback && this.isPlaying)
       else this.stop()
     }
   }
 
   /** 队列内拖拽排序：移动一项，并让 index 继续指向"正在播的那首" */
   moveInQueue(from, to) {
-    if (from === to) return
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from === to) return
     const len = this.tracks.length
     if (from < 0 || to < 0 || from >= len || to >= len) return
-    // v3.3.13：用当前曲对象引用定位 —— 队列含重复 id 时 findIndex 会指向错误副本
-    const cur = this.current
+    // 多次加入同一曲目时，对象引用也相同。按移动区间平移下标，保留当前行和随机顺序。
+    const moved = i => {
+      if (i === from) return to
+      if (from < i && i <= to) return i - 1
+      if (to <= i && i < from) return i + 1
+      return i
+    }
     const [item] = this.tracks.splice(from, 1)
     this.tracks.splice(to, 0, item)
-    if (cur) {
-      const idx = this.tracks.indexOf(cur)
-      if (idx >= 0) this.index = idx
-    }
-    this._buildShufflePool()
+    this.index = moved(this.index)
+    this._shufflePool = this._shufflePool.map(moved)
     this.emit('queue-change', this.tracks, this.index)
   }
 
@@ -188,12 +207,19 @@ class Player extends Emitter {
     this.emit('loading-change', next)
   }
 
-  _buildShufflePool() {
+  _buildShufflePool(start = this.index) {
     this._shufflePool = this.tracks.map((_, i) => i)
     for (let i = this._shufflePool.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1))
       ;[this._shufflePool[i], this._shufflePool[j]] = [this._shufflePool[j], this._shufflePool[i]]
     }
+    // 新队列以当前曲为首项。整轮结束再重洗时，只避免首尾连续播放同一条。
+    const pool = this._shufflePool
+    let first = pool.indexOf(start)
+    if (first < 0 && pool.length > 1 && pool[0] === this.index) {
+      first = 1 + Math.floor(Math.random() * (pool.length - 1))
+    }
+    if (first > 0) [pool[0], pool[first]] = [pool[first], pool[0]]
   }
 
   /* ---------- 播放控制 ---------- */
@@ -246,13 +272,16 @@ class Player extends Emitter {
   _loadCurrent(autoplay = true) {
     const track = this.current
     if (!track) { this.stop(); return }
-    // v2.8.49：每次换源都先收掉上一首的看门狗，避免旧定时器误报新曲
     this._clearLoadWatchdog()
+    this._clearFade()
+    this.playbackRevision++
+    this.wantsPlayback = autoplay
+    this._failed = false
     this._loadReady = false
     this._setLoading(true)
     // 切走之前把上一首的播放位置报出去（长音轨断点续播要靠它）
     if (this._loadedTrack && this._loadedTrack.id !== track.id) {
-      this.emit('track-leave', this._loadedTrack, this.audio.currentTime || 0)
+      this.emit('track-leave', this._loadedTrack, this.position)
     }
     this._loadedTrack = track
     this._endingHandled = false
@@ -280,7 +309,7 @@ class Player extends Emitter {
       this._clearLoadWatchdog()
       this._setLoading(false)
       this.emit('track-change', track)
-      this.emit('error', err)
+      this._failLoad(err)
       return
     }
     this.audio.src = track.audio
@@ -298,28 +327,39 @@ class Player extends Emitter {
     }
     // 第四轮 §4.6(e)：停止后 current 还在、src 已被清掉。以前直接 audio.play()，
     // 界面显示「播放中」却没有声音、进度按插值空走（假播放）。这里重新加载当前曲。
-    if (!this.audio.src) { this._loadCurrent(true); return }
+    if (!this.audio.src || this._failed) { this._loadCurrent(true); return }
     // v3.3.73（A02）：当前曲压根没有地址（在线代理未就绪 / 文件已不在）时，audio 里可能
     // 还留着上一首的 src —— 直接 play() 会把上一首放出来。走一次 _loadCurrent 让它报错。
     if (!this.current.audio) { this._loadCurrent(true); return }
+    this.wantsPlayback = true
+    const revision = ++this.playbackRevision
     const p = this.audio.play()
     if (p && p.catch) p.catch((err) => {
+      if (revision !== this.playbackRevision) return
       // 自动播放策略拒绝（NotAllowedError）不是文件坏了，别触发自动跳曲
-      if (!err || err.name === 'AbortError' || err.name === 'NotAllowedError') return
+      if (!err || err.name === 'AbortError') return
+      if (err.name === 'NotAllowedError') {
+        this.wantsPlayback = false
+        this._clearLoadWatchdog()
+        this._setLoading(false)
+        return
+      }
       console.warn('[player] play 失败:', err.message)
       // v3.3.18：直链失效 / 格式不支持时以前只打一行 warn，app.js 的 error
       // 处理完全收不到 —— 界面停在「播放中」却没声音，也不会自动跳曲
-      this.emit('error', err)
+      this._failLoad(err)
     })
     this._fadeIn()
   }
 
   pause() {
+    this.wantsPlayback = false
+    this.playbackRevision++
     this._fadeOut(() => this.audio.pause())
   }
 
   toggle() {
-    if (this.isPlaying) this.pause()
+    if (this.isPlaying && !this._fadeTimeout) this.pause()
     else this.play()
   }
 
@@ -335,12 +375,14 @@ class Player extends Emitter {
    */
   stop() {
     this._clearLoadWatchdog()
+    this.wantsPlayback = false
+    this.playbackRevision++
     this._loadReady = false
     this._setLoading(false)
     this._clearFade()
     const prev = this._loadedTrack
     let pos = 0
-    try { pos = Number(this.audio.currentTime) || 0 } catch (e) { pos = 0 }
+    try { pos = Number(this.position) || 0 } catch (e) { pos = 0 }
     this.audio.pause()
     if (prev) {
       this._loadedTrack = null
@@ -438,11 +480,8 @@ class Player extends Emitter {
     let p = pos + dir
     if (p < 0) p = this._shufflePool.length - 1
     if (p >= this._shufflePool.length) {
-      // 一轮放完：重新洗牌，避免立刻重复当前曲
-      this._buildShufflePool()
-      const np = this._shufflePool.indexOf(this.index)
-      p = np >= 0 ? np + 1 : 0
-      if (p >= this._shufflePool.length) p = 0
+      this._buildShufflePool(-1)
+      p = 0
       this._shuffleWrapped = true
     }
     const target = this._shufflePool[p]
@@ -450,6 +489,8 @@ class Player extends Emitter {
   }
 
   _onEnded() {
+    // 主动暂停（含淡出中）、停止或加载失败后，迟到的曲终不能启动下一首或触发关机。
+    if (!this.wantsPlayback || this._failed) return
     // v3.3.13：mpv 曲末双事件；mpvaudio 有 700ms 窗，这里再兜一层
     if (this._endingHandled || Date.now() - (this._lastEndedAt || 0) < 700) return
     this._lastEndedAt = Date.now()
@@ -467,6 +508,7 @@ class Player extends Emitter {
     if (this.mode === 'order' && this.index >= this.tracks.length - 1) {
       // v3.3.13：停在最后一首也要复位守卫，否则手动重播播完会被吞
       this._endingHandled = false
+      this.wantsPlayback = false
       this.emit('state-change', false)
       // v2.1：整队播完（顺序模式停在最后一首）——主进程据此决定要不要关机/休眠
       this.emit('queue-end')
@@ -480,7 +522,8 @@ class Player extends Emitter {
   seek(sec) {
     const dur = this.audio.duration || 0
     if (!Number.isFinite(sec)) sec = 0
-    if (!dur) { this._pendingSeek = sec; return }
+    if (!dur) { this._pendingSeek = Math.max(0, sec); return }
+    this._pendingSeek = null
     this.audio.currentTime = Math.max(0, Math.min(sec, dur - 0.05))
     this.emit('time', this.audio.currentTime, dur)
   }
@@ -560,7 +603,7 @@ class Player extends Emitter {
     // v3.3.9：早退分支也要清 _fadeTimeout —— 暂停→静音→播放的序列里，
     // 残留的「淡完即暂停」定时器会在 fadeMs+30ms 后把刚点的播放按下去
     if (this.audio.noFade || this.muted) { this._clearFade(); return }
-    this.audio.volume = 0
+    if (!this._fadeTimeout) this.audio.volume = 0
     this._fadeTo(this.volume, 'in')
   }
 

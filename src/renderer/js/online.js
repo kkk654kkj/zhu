@@ -3,8 +3,7 @@
  * 在线搜索视图（联网版 v3.0）。
  *
  * 与本地曲库解耦：结果不进 state.tracks，播放时构造 ClientTrack 交给 player，
- * 队列只放「同一个源」的条目——跨源歌曲的版权状态差别太大，混在一个队列里
- * 会出现「切下一首就放不出来」。
+ * 点播按本页结果建立队列，播放请求与每日推荐共用顺序。
  */
 
 /** 音质设置的统一出口：主进程只认 lossless / best / 128k 三个值 */
@@ -74,19 +73,21 @@ const Online = {  list: [],            // 当前搜索结果（OnlineSong）
   proxyBase: '',       // 本地代理基地址 http://127.0.0.1:<port>
   enabled: new Set(),  // 本次参与搜索的源
   dl: [],             // 下载任务（主进程推过来的快照）
+  _playToken: 0,
   _ready: false,
 
   async init() {
     // _ready 只在**全部初始化成功后**才置位：以前一进来就置 true，
     // 中途抛错（元素缺失 / 接口异常）会留下「已就绪但不可用」的死状态，
     // 重新进入面板也不会再试一次。
-    if (this._ready || this._initing) return
-    this._initing = true
+    if (this._ready) return
+    if (this._initing) return this._initing
+    this._initing = this._initOnce()
     try {
-      await this._initOnce()
+      await this._initing
       this._ready = true
     } finally {
-      this._initing = false
+      this._initing = null
     }
   },
 
@@ -192,7 +193,7 @@ const Online = {  list: [],            // 当前搜索结果（OnlineSong）
     const go = () => this.search(true)
     onEl('opGo', 'click', go)
     onEl('opInput', 'keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); go() }
+      if (e.key === 'Enter' && !e.isComposing && !e.repeat) { e.preventDefault(); go() }
     })
 
     onEl('opSources', 'click', async (e) => {
@@ -281,7 +282,8 @@ const Online = {  list: [],            // 当前搜索结果（OnlineSong）
     })
   },
 
-  setStatus(text, showMore) {
+  setStatus(text, showMore, resolving = null) {
+    this._resolving = resolving
     const st = document.getElementById('opStatus')
     if (st) st.innerHTML = text
     const more = document.getElementById('opMore')
@@ -394,53 +396,46 @@ const Online = {  list: [],            // 当前搜索结果（OnlineSong）
     const input = document.getElementById('opInput')
     const kw = (input.value || '').trim()
     if (!kw) { input.focus(); return }
-    // v3.3.80：粘的是汽水分享链接 / track_id 时，直接解析成一首歌来播，不当关键词去搜。
-    // 汽水没有搜索接口（青听网关只给它「按 id 换直链」），这是它唯一的入口。
-    // 只在「http 开头」或「15~20 位纯数字」时才多发这一趟 IPC，中文关键词零开销。
-    if (/^https?:\/\//i.test(kw) || /^\d{15,20}$/.test(kw)) {
-      const link = await window.api.onlineResolveLink(kw).catch(() => null)
-      if (link && link.song) {
-        this._searchReq++                    // 抢占正在进行的那轮搜索，旧回调作废
-        this._searchRound++
-        this.loading = false
-        const btnGo = document.getElementById('opGo')
-        if (btnGo) btnGo.disabled = false
-        this.keyword = link.song.title
-        this.page = 1
-        this.list = [link.song]
-        this.hasMore = false
-        this.render(0)
-        this.setStatus('已识别汽水链接：' + esc(link.song.artist) + ' · ' + esc(link.song.title), false)
-        if (link.note) toast(link.note, 3500)
-        await this.play(link.song)
-        return
-      }
-      // 不是汽水 / 解析失败：继续按普通关键词搜索（旧行为不变）
-    }
-    // v3.3.63：以前是一把 loading 布尔锁 —— 搜索最长要十几秒（四家并发，单源超时 15s），
-    // 期间「加载更多」和「换关键词回车」都被静默吞掉，界面上没有任何反馈，看着像卡死。
-    // 现在：换关键词（reset）可以抢占旧的，旧结果回来时代次对不上就丢弃；
-    // 只有「加载更多」在搜索中才拒绝，并且明确提示，不再无声无息。
+    // 输入框已经换词时，“加载更多”也必须从第一页开始。
+    if (kw !== this.keyword) reset = true
     if (this.loading && !reset) { toast('正在搜索，请稍候', 1500); return }
     const reqId = ++this._searchReq
     this.loading = true
     if (reset) this._searchRound++
-    this.keyword = kw
-    this.page = reset ? 1 : this.page + 1
+    const page = reset ? 1 : this.page + 1
     this.setStatus('正在搜索「' + esc(kw) + '」…', false)
-    const btn = document.getElementById('opGo')
-    if (btn) btn.disabled = true
     const t0 = performance.now()
     try {
+      // 链接解析也属于这一轮搜索。新关键词、手动选歌或暂停都优先于旧链接的自动播放。
+      if (/^https?:\/\//i.test(kw) || /^\d{15,20}$/.test(kw)) {
+        const token = this._playToken
+        const revision = player.playbackRevision
+        const link = await window.api.onlineResolveLink(kw).catch(() => null)
+        if (reqId !== this._searchReq) return
+        if (link && link.song) {
+          this.keyword = kw
+          this.page = 1
+          this.list = [link.song]
+          this.hasMore = false
+          this.render(0)
+          this.setStatus('已识别汽水链接：' + esc(link.song.artist) + ' · ' + esc(link.song.title), false)
+          if (link.note) toast(link.note, 3500)
+          if (token === this._playToken && revision === player.playbackRevision) await this.play(link.song)
+          return
+        }
+      }
       const r = await window.api.onlineSearch({
         keyword: kw,
-        page: this.page,
+        page,
         limit: 30,
         sources: Array.from(this.enabled)
       })
       // 已被更新的一轮搜索取代：结果整体丢弃，别把旧词的结果写进新词的列表
       if (reqId !== this._searchReq) return
       const list = (r && r.list) || []
+      // 请求成功才提交关键词和页码。失败重试时仍从同一页取。
+      this.keyword = kw
+      this.page = page
       const appendFrom = reset ? 0 : this.list.length
       if (reset) {
         this.list = list
@@ -471,21 +466,12 @@ const Online = {  list: [],            // 当前搜索结果（OnlineSong）
           : '没搜到结果，换个关键词试试',
         this.hasMore
       )
-      if (!this.list.length) this.setStatus('没搜到结果，换个关键词试试', false)
     } catch (err) {
       if (reqId !== this._searchReq) return
-      // v3.3.7：失败要回滚 page —— 以前 page 已经 +1，下次「加载更多」
-      // 直接请求下下页，中间一页结果永久丢失
-      if (!reset) this.page = Math.max(1, this.page - 1)
-      // 第四轮 §4.5.3 #15：界面留着旧结果却写「搜索失败」，用户会以为那是这次的结果。
-      // 明确标出「下面是上一次的结果」。
-      const keep = reset ? '' : '（下面仍是上一次的结果）'
-      this.setStatus('搜索失败：' + esc(err.message || '网络异常') + keep, this.hasMore)
+      const keep = this.list.length ? '（下面仍是上一次的结果）' : ''
+      this.setStatus('搜索失败：' + esc(err.message || '网络异常') + keep, !reset && this.hasMore)
     } finally {
-      if (reqId === this._searchReq) {
-        this.loading = false
-        if (btn) btn.disabled = false
-      }
+      if (reqId === this._searchReq) this.loading = false
     }
   },
 
@@ -514,15 +500,19 @@ const Online = {  list: [],            // 当前搜索结果（OnlineSong）
     this._playToken = token
     const round = this._searchRound
     const listAtStart = this.list
-    const key = `${song.source}:${song.id}`
-    this.setStatus('正在解析「' + esc(song.title) + '」…', this.hasMore)
+    const revision = player.playbackRevision
+    this.setStatus('正在解析「' + esc(song.title) + '」…', this.hasMore, token)
+    const cancelled = () => {
+      // 别清掉后来搜索或另一首歌的提示。
+      if (this._resolving === token) this.setStatus('已取消点播', this.hasMore)
+    }
     const r = await window.api.onlinePlayable(song).catch((err) => ({ ok: false, error: err.message }))
-    if (token !== this._playToken) return   // 已被新的播放请求取代，这次作废
+    if (token !== this._playToken) return cancelled()   // 已被新的播放请求取代，这次作废
     // 解析期间若发起了新搜索，状态栏与 state.visible 已属于新结果，
     // 别用旧歌快照覆盖；但歌本身照播（点播意图不能丢）。this.list 本就不写。
-    const stale = round !== this._searchRound
+    if (revision !== player.playbackRevision) return cancelled()
     if (!r || !r.ok) {
-      if (!stale) this.setStatus('❌ ' + esc((r && r.error) || '解析失败'), this.hasMore)
+      if (round === this._searchRound) this.setStatus('❌ ' + esc((r && r.error) || '解析失败'), this.hasMore)
       toast((r && r.error) || '解析失败', 3000)
       return
     }
@@ -533,7 +523,9 @@ const Online = {  list: [],            // 当前搜索结果（OnlineSong）
     await this.ensureBase()
     // v3.3.77（P2-11）：ensureBase 也是 await（端口重绑可能几秒）。上面 497 行那次
     // 复检之后用户可能又点了别的歌，这里回来必须再判一次，否则旧请求会把新点的歌覆盖掉。
-    if (token !== this._playToken) return
+    if (token !== this._playToken) return cancelled()
+    if (revision !== player.playbackRevision) return cancelled()
+    const stale = round !== this._searchRound
     if (!this.proxyBase) {
       if (!stale) this.setStatus('❌ 本地代理未就绪（端口绑定失败），请稍后重试', this.hasMore)
       toast('本地代理未就绪，在线播放暂不可用。稍后重试或重启应用', 4000)
@@ -547,7 +539,7 @@ const Online = {  list: [],            // 当前搜索结果（OnlineSong）
     if (idx >= 0) queue[idx] = track
     else queue.unshift(track)
 
-    if (!stale) state.visible = queue   // 让「播放全部 / 上一首下一首」在这批结果里生效
+    if (!stale && state.view === 'online') state.visible = queue   // 让「播放全部 / 上一首下一首」在这批结果里生效
     player.setMode('list')
     player.setQueue(queue, idx >= 0 ? idx : 0, true)
     this.markPlaying(track.id)

@@ -1358,10 +1358,9 @@ function main() {
         /const song = await Online\.recoverFromSources\(meta\)/.test(app68) &&
         /if \(!player\.current \|\| player\.current\.id !== cur\.id\) return/.test(app68))
 
-      ok('v3.3.68：每日推荐点播加并发 token（连点不再让旧解析覆盖新歌）',
-        /const token = \(this\._playToken \|\| 0\) \+ 1/.test(d68) &&
-        /this\._playToken = token/.test(d68) &&
-        /if \(token !== this\._playToken\) return/.test(d68))
+      ok('每日推荐点播和播放全部与在线搜索共用播放序号，并检查本地播放变化',
+        (d68.match(/Online\._playToken = token/g) || []).length === 2 &&
+        (d68.match(/if \(token !== Online\._playToken \|\| revision !== player\.playbackRevision\) return/g) || []).length >= 3)
 
       ok('v3.3.68：底栏收藏固定入口 id（元数据与收藏同一首）',
         /const id = state\.currentId[\s\S]{0,400}const ready = await Online\.rememberTrack/.test(m68) &&

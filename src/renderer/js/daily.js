@@ -586,27 +586,29 @@ const Daily = {
 
   /** 在线行：复用在线搜索视图的解析 / 代理 / ClientTrack 构造，队列 = 本页全部在线曲目 */
   async playOnline(song) {
-    // v3.3.68：与在线搜索页 Online.play 同款并发 token ——
-    // onlinePlayable 解析要 1~7 秒，连点两首时后返回的旧解析会把正在播的新歌
-    // 换成旧歌。token 自增，await 后不是最后一次请求就整段作废。
-    const token = (this._playToken || 0) + 1
-    this._playToken = token
+    // 点播、播放全部、搜索页共用同一个序号。等待期间换批次也不能混入新歌。
+    const token = (Online._playToken || 0) + 1
+    Online._playToken = token
+    const revision = player.playbackRevision
+    const batch = this.token
+    const songs = this.onlineSongs()
     try { await Online.init() } catch { /* 下面按 proxyBase 判断 */ }
     // v3.3.71（T02-03）：init 的结论可能早已过期（端口重绑 / 当时被拦），播前现问一次
     await Online.ensureBase()
+    if (token !== Online._playToken || revision !== player.playbackRevision) return
     if (!Online.proxyBase) {
       toast('本地代理未就绪，在线播放暂不可用。稍后重试或重启应用', 4000)
       return
     }
     const r = await window.api.onlinePlayable(song).catch((err) => ({ ok: false, error: err.message }))
-    if (token !== this._playToken) return   // 已被更晚的播放请求取代，这次作废
+    if (token !== Online._playToken || revision !== player.playbackRevision) return
     if (!r || !r.ok) { toast((r && r.error) || '解析失败', 3000); return }
     const track = Online.toTrack(song, r)
-    const queue = this.onlineSongs().map((s) => Online.toTrack(s, null))
+    const queue = songs.map((s) => Online.toTrack(s, null))
     const idx = queue.findIndex((t) => t.id === track.id)
     if (idx >= 0) queue[idx] = track
     else queue.unshift(track)
-    state.visible = queue
+    if (state.view === 'daily' && batch === this.token) state.visible = queue
     player.setMode('list')
     player.setQueue(queue, idx >= 0 ? idx : 0, true)
     const hi = r.level === 'jymaster' || r.level === 'master' || (r.bitrate || 0) >= 1411
@@ -628,15 +630,17 @@ const Daily = {
       // 用户在等待期间点了某一首，播放全部后完成会把用户的选择覆盖掉。
       const token = (Online._playToken || 0) + 1
       Online._playToken = token
+      const revision = player.playbackRevision
+      const batch = this.token
       try { await Online.init() } catch { /* 下面按 proxyBase 判断 */ }
       await Online.ensureBase()
-      if (token !== Online._playToken) return
+      if (token !== Online._playToken || revision !== player.playbackRevision) return
       if (!Online.proxyBase) {
         toast('本地代理未就绪，在线播放暂不可用。稍后重试或重启应用', 4000)
         return
       }
       const queue = songs.map((s) => Online.toTrack(s, null))
-      state.visible = queue
+      if (state.view === 'daily' && batch === this.token) state.visible = queue
       player.setMode('list')
       player.setQueue(queue, 0, true)
       toast(`已入队 ${queue.length} 首在线歌曲 · ${this.qualityLabel()}优先 · 放不出来会自动跳下一首`, 3500)
