@@ -166,11 +166,11 @@ async function createAudioEngine(settings) {
     // 否则说完指令时新曲早过了 3 秒，永远只是在重放当前这首。
     prev: () => player.prev(true),
     toggle: () => {
-      if (!player.current && state.visible.length) player.setQueue(state.visible, 0, true)
+      if (!player.tracks.length && state.visible.length) player.setQueue(state.visible, 0, true)
       else player.toggle()
     },
     play: () => {
-      if (!player.current && state.visible.length) player.setQueue(state.visible, 0, true)
+      if (!player.tracks.length && state.visible.length) player.setQueue(state.visible, 0, true)
       else player.play()
     },
     pause: () => player.pause(),
@@ -244,37 +244,28 @@ async function createAudioEngine(settings) {
  */
 function restoreSession(session) {
   if (!session || !Array.isArray(session.queueIds) || !session.queueIds.length) return
-  const queue = session.queueIds.map((id) => state.byId.get(id)).filter(Boolean)
+  // 先定位原队列里的那一行，再过滤已失效的曲目。同一首可能重复出现多次。
+  const ids = session.queueIds
+  let index = session.index ?? 0
+  if (!Number.isInteger(index) || index < 0 || index >= ids.length) index = -1
+  if (session.currentId && ids[index] !== session.currentId) index = ids.indexOf(session.currentId)
+  const queue = []
+  let startIndex = -1
+  ids.forEach((id, i) => {
+    const track = state.byId.get(id)
+    if (!track) return
+    if (i === index) startIndex = queue.length
+    queue.push(track)
+  })
   if (!queue.length) return
-  // v3.3.17：优先按 currentId 定位。队列里有被过滤掉的在线曲时，index 已经错位，
-  // 按 index 取会让「当前曲」变成别的歌，currentTime 也被 seek 进错误的文件。
-  let startIndex = session.index || 0
-  let seekTo = session.currentTime
-  if (session.currentId) {
-    const byId = queue.findIndex((t) => t.id === session.currentId)
-    if (byId >= 0) startIndex = byId
-    else { startIndex = 0; seekTo = 0 }   // 上次那首已经不在队列里，别把进度用到别的歌上
-  }
-  // 第四轮 §4.3 #2：queue 已被 filter(Boolean) 压缩过，原始 index 可能越界 ——
-  // 以前只判 currentId，没有 currentId 的旧会话会直接用未压缩的 index 索引压缩后的队列，
-  // 恢复出来的「当前曲」是别的歌，概率性地每次启动都错。
-  if (!(startIndex >= 0) || startIndex >= queue.length) { startIndex = 0; seekTo = 0 }
   state.restoringSession = true
-  player.setQueue(queue, startIndex, false)
-  state.restoringSession = false
+  try { player.setQueue(queue, Math.max(0, startIndex), false) }
+  finally { state.restoringSession = false }
   player.mode = session.mode || 'list'
   UI.setMode(player.mode)
-  if (seekTo) {
-    // 第四轮 §4.3 #3：once 监听挂在 audio 上没有取消路径 —— 用户在这个事件到达前切歌，
-    // once 会被新曲消费，把上一首的进度 seek 进新歌（独占下 MpvAudio 的 setter 直接 mpvSeek）。
-    // 记下目标曲目，回调里比对，代次不符就丢弃。
-    const expectId = queue[startIndex] ? queue[startIndex].id : ''
-    const onMeta = () => {
-      const curId = player.current ? player.current.id : ''
-      if (expectId && curId !== expectId) return
-      try { audio.currentTime = seekTo } catch (e) { /* 时长未知时忽略 */ }
-    }
-    audio.addEventListener('loadedmetadata', onMeta, { once: true })
+  // 借用播放器自己的待跳转位置。切歌会清除它，手动跳转也可以覆盖它。
+  if (startIndex >= 0 && Number.isFinite(session.currentTime) && session.currentTime > 0) {
+    player.seek(session.currentTime)
   }
 }
 
@@ -415,7 +406,7 @@ async function boot() {
   }
   // 睡眠定时到点：player.pause() 会走正常的淡出，不会突然静音（v1.7）
   window.api.onSleepTimer(() => {
-    if (player && player.isPlaying) player.pause()
+    if (player && (player.isPlaying || player.wantsPlayback)) player.pause()
     toast('睡眠定时已到，播放已暂停', 4000)
   })
   // 睡眠定时状态（v2.2：入口从托盘移到 app 内播放条）
@@ -817,9 +808,8 @@ function bindPlayer() {
     if (player.current) UI.renderNowPlaying(player.current, playing)
     pushDesktopLyric()
     if (!playing) {
-      // 失败自动跳曲窗口内暂停/拖进度/睡眠定时到点：立刻撤掉待跳定时器，
-      // 否则 400/500ms 后仍会强切下一首、打断用户暂停
-      cancelSkipTimer()
+      // 后端报告暂停也可能是加载失败；主动暂停由播放器立即撤销播放意图。
+      if (!player.wantsPlayback) cancelSkipTimer()
       saveSession()
     }
     // 任务栏缩略图的播放/暂停按钮要跟着变
@@ -833,7 +823,7 @@ function bindPlayer() {
     pushVoicePlayback(false)
     // 播过 3 秒 = 真的在出声，连续失败计数清零（计数只认「没播出来」）
     if (cur > 3 && state.consecutiveFails) state.consecutiveFails = 0
-    UI.setProgress(cur, dur)
+    if (state.seekPreview !== player.playbackRevision) UI.setProgress(cur, dur)
     UI.updateLyricIndex(cur + state.lyricOffset)
     pushDesktopLyric()
     enforceAbLoop(cur)
@@ -887,6 +877,8 @@ function bindPlayer() {
     // error / file-error 两类事件，不去重会一次失败跳两首）
     if (cur && state.lastErrKey === cur.id && Date.now() - state.lastErrAt < 2000) return
     if (cur) { state.lastErrKey = cur.id; state.lastErrAt = Date.now() }
+    // 启动恢复、预加载和用户已暂停的曲目都不能触发自动播放。
+    if (!cur || !player.wantsPlayback) return
 
     // 独占模式下多半是声卡/引擎问题，不是文件坏了：绝不自动跳曲。
     // （v3.3.18 起回退共享只置 state.exclusiveFellBack，后端仍是 mpv，判据不变）
@@ -919,16 +911,12 @@ function bindPlayer() {
         : '该歌曲无法播放，已跳过'),
       cur && cur.isDsd ? 4000 : (cur && cur.online ? 2500 : 1800))
 
-    // 排定时器前先清掉旧的，避免多次失败叠加多个定时器
+    // 等待期间只要用户暂停、重试或换曲，就让这次自动跳过失效。
     cancelSkipTimer()
-    // v2.8.84：排定时器时记下「当时是否在播」。回调里不能再看 player.isPlaying——
-    // 原生 <audio> error 触发后 paused 立即为 true，闸门会把自动跳曲吞掉（toast 却说已跳过）；
-    // MpvAudio 又不会翻 _paused，两后端行为分裂。统一为「当时在播就跳」。
-    // 等待窗口内用户暂停另有 state-change 里的 cancelSkipTimer 兜底，不靠这个闸门。
-    const wasPlaying = player.isPlaying
+    const revision = player.playbackRevision
     state.skipTimer = setTimeout(() => {
       state.skipTimer = null
-      if (!wasPlaying) return    // 排定时器时就没在播，别强跳
+      if (!player.wantsPlayback || revision !== player.playbackRevision) return
       state.autoSkipping = true
       try { player.skipToNext() } finally { state.autoSkipping = false }
     }, cur && cur.online ? 500 : 400)
@@ -1322,7 +1310,7 @@ function bindListKeyboard() {
   }
 
   document.addEventListener('keydown', (e) => {
-    if (e.altKey || e.metaKey) return
+    if (e.altKey || e.metaKey || e.isComposing || e.defaultPrevented) return
     if (!listOk()) return
     // 只有焦点在列表本体上时才接管方向键 —— 否则会和全局快捷键
     // （↑↓ 音量、←→ 快进）打架。点一下列表行 / Tab 进列表即激活。
@@ -1359,6 +1347,7 @@ function bindListKeyboard() {
       case 'Enter': {
         e.preventDefault()
         e.stopPropagation()
+        if (e.repeat) break
         const t = state.visible[Math.max(0, Math.min(n - 1, idx))]
         if (!t) break
         if (e.ctrlKey) {
@@ -1373,7 +1362,7 @@ function bindListKeyboard() {
         if (!state.visible[idx]) return
         e.preventDefault()
         e.stopPropagation()
-        player.toggle()
+        if (!e.repeat) player.toggle()
         break
       }
       case 'Escape': exitKb(); break
@@ -1471,7 +1460,7 @@ function bindLyricUi() {
 function bindTransportUi() {
   // 播放控制
   document.getElementById('btnPlay').addEventListener('click', () => {
-    if (!player.current && state.visible.length) {
+    if (!player.tracks.length && state.visible.length) {
       player.setQueue(state.visible, 0, true)
       return
     }
@@ -1645,6 +1634,7 @@ function bindPopupUi() {
     const track = player.tracks[i]
     if (track) {
       player.index = i
+      if (player.mode === 'shuffle') player._buildShufflePool()
       player._loadCurrent(true)
     }
   })
@@ -1725,7 +1715,7 @@ function bindWindowUi() {
   document.querySelector('.mv-body').addEventListener('dblclick', () => toggleMini(false))
 
   document.getElementById('mvPlay').addEventListener('click', () => {
-    if (!player.current && state.visible.length) {
+    if (!player.tracks.length && state.visible.length) {
       player.setQueue(state.visible, 0, true)
       return
     }
@@ -1750,59 +1740,73 @@ function bindWindowUi() {
  * duration 每次实时读（切歌瞬间还没更新过）。
  */
 function bindProgressBar(el) {
+  // 拖动期间只有手指/鼠标能更新预览；中途切歌则丢弃旧手势。
   bindBar(el,
-    (ratio) => player.seekRatio(ratio),
-    (ratio) => UI.setProgress(ratio * (audio.duration || 0), audio.duration || 0),
-    () => UI.setProgress(audio.currentTime, audio.duration || 0)
+    (ratio) => {
+      if (state.seekPreview === player.playbackRevision) player.seekRatio(ratio)
+    },
+    (ratio) => {
+      if (state.seekPreview == null) state.seekPreview = player.playbackRevision
+      if (state.seekPreview === player.playbackRevision) {
+        UI.setProgress(ratio * (audio.duration || 0), audio.duration || 0)
+      }
+    },
+    () => {
+      state.seekPreview = null
+      UI.setProgress(audio.currentTime, audio.duration || 0)
+    }
   )
 }
 
 /** 进度/音量条通用拖拽 */
 function bindBar(el, onCommit, onPreview, onReset) {
-  let dragging = false
+  let pointer = null
   const ratioOf = (e) => {
     const r = el.getBoundingClientRect()
     return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width))
   }
   el.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return          // v2.8.55：只认主键，右键不再顺手 seek
-    dragging = true
-    el.setPointerCapture(e.pointerId)
+    if (pointer != null || e.isPrimary === false) return
+    try { el.setPointerCapture(e.pointerId) } catch { return }
+    pointer = e.pointerId
     onPreview(ratioOf(e))
   })
   el.addEventListener('pointermove', (e) => {
-    if (!dragging) return
+    if (pointer == null || pointer !== e.pointerId) return
     onPreview(ratioOf(e))
   })
   // 第四轮 §4.4 #4：pointercancel（滚动/手势打断）以前与 pointerup 共用 end()，
   // 会把「取消」当成一次真实提交 → 非预期 seek / 音量突变
   const end = (e, commit) => {
-    if (!dragging) return
-    dragging = false
+    if (pointer == null || pointer !== e.pointerId) return
+    pointer = null
     try { el.releasePointerCapture(e.pointerId) } catch {}
     if (commit) onCommit(ratioOf(e))
     onReset()
   }
   el.addEventListener('pointerup', (e) => end(e, true))
   el.addEventListener('pointercancel', (e) => end(e, false))
+  el.addEventListener('lostpointercapture', (e) => end(e, false))
 }
 
 /* ================= 长音轨断点续播见 js/resume.js ================= */
 
 function saveSession() {
-  if (!player) return
+  if (!player || state.restoringSession) return
   const ids = player.tracks.map((t) => t.id)
   if (!ids.length) return
   // 长音轨顺便记一下断点位置
   const cur = player.current
-  if (cur && audio.duration > RESUME_MIN_DURATION) rememberResume(cur.id, audio.currentTime)  
+  const currentTime = player.position
+  if (cur && audio.src && audio.duration >= RESUME_MIN_DURATION) rememberResume(cur.id, currentTime)
   window.api.setSession({
     queueIds: ids,
     index: player.index,
     // v3.3.17：同时记当前曲 id。恢复时队列里有已下架的在线曲（或曲库被扫描删曲），
     // 只按 index 取会落到错误的歌上，进度还会被 seek 进那个错的文件。
     currentId: cur ? cur.id : null,
-    currentTime: audio.currentTime || 0,
+    currentTime,
     mode: player.mode
   }).catch(() => {})
 }

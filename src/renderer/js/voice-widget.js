@@ -326,19 +326,15 @@
     bindPanel()
     showVersion()
     if (dock) dock.hidden = false
+    var DOCK_KEY = 'lx.voiceDockPos'
     dockRestore()
-    window.addEventListener('resize', function () {
-      if (isFloat || !dock || !localStorage.getItem(DOCK_KEY)) return
-      var r = dock.getBoundingClientRect()
-      dockApply(dockClamp(r.left, r.top), false)
-    })
+    window.addEventListener('resize', dockRestore)
 
     // ---- v2.8.81/2.8.83：按下压扁、松手回弹；按住小球可拖动 ----
     // 浮窗：拖的是整个窗口（走 IPC 改窗口坐标）。
     // 主界面：拖的是小球本身（固定定位改成 left/top，位置存 localStorage，重开还在）。
     var dragState = null
     var suppressClick = false
-    var DOCK_KEY = 'lx.voiceDockPos'
 
     function dockClamp(left, top) {
       var w = dock ? dock.offsetWidth : 56
@@ -358,7 +354,7 @@
     }
 
     function dockRestore() {
-      if (!dock || isFloat) return
+      if (!dock || isFloat || document.body.classList.contains('mini')) return
       try {
         var raw = localStorage.getItem(DOCK_KEY)
         if (!raw) return
@@ -438,6 +434,7 @@
         api.voiceDragMove(p.x, p.y).catch(function () {})
         return
       }
+      if (document.body.classList.contains('mini')) return
       var d = dragDelta(st, p.x, p.y)
       st.dx = d.dx
       st.dy = d.dy
@@ -487,6 +484,8 @@
           // 拖动期间只动了 transform，松手才落到 left/top 并存盘
           dock.style.willChange = ''
           dock.style.transform = ''
+          // 迷你窗口固定小球位置，拖动仍抑制误点，但不覆盖完整窗口的坐标。
+          if (document.body.classList.contains('mini')) return
           var left = st.left + (st.dx || 0)
           var top = st.top + (st.dy || 0)
           // 贴边吸附：离左/右边缘 24px 以内就吸过去，避免半个球挂在窗口外

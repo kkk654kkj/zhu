@@ -46,6 +46,7 @@
   let pendingDx = 0
   let pendingDy = 0
   let raf = 0
+  let sentAt = -Infinity
   let capturedEl = null
   let capturedId = null
   // v2.8.106：每帧对照上一次已发位移去重（指针停下不空发、位置没变不重发）。
@@ -56,13 +57,15 @@
     raf = 0
     if (!dragging) return
     if (pendingDx === lastDx && pendingDy === lastDy) return
+    sentAt = performance.now()
     lastDx = pendingDx
     lastDy = pendingDy
     try { window.api.dragMove(pendingDx, pendingDy) } catch { /* 窗口已经在关 */ }
   }
 
-  const stop = () => {
+  const stop = (commit = false) => {
     if (!dragging) return
+    if (raf && commit === true) { cancelAnimationFrame(raf); flush() }
     dragging = false
     if (raf) { cancelAnimationFrame(raf); raf = 0 }
     if (capturedEl) {
@@ -87,6 +90,7 @@
       startY = e.screenY
       pendingDx = 0
       pendingDy = 0
+      sentAt = -Infinity
       lastDx = NaN
       lastDy = NaN
       capturedEl = el
@@ -103,10 +107,13 @@
     if (!dragging) return
     pendingDx = e.screenX - startX
     pendingDy = e.screenY - startY
-    // 每帧最多一发，合并到合成器帧边界（v2.8.106：主进程原生移动后可满帧下发）
-    if (!raf) raf = requestAnimationFrame(flush)
+    // 常规移动直接发送。仅合并 2ms 内的突发事件，避免原生移动积压。
+    if (performance.now() - sentAt >= 2) {
+      if (raf) cancelAnimationFrame(raf)
+      flush()
+    } else if (!raf) raf = requestAnimationFrame(flush)
   }, true)
-  window.addEventListener('pointerup', stop)
+  window.addEventListener('pointerup', () => stop(true))
   window.addEventListener('pointercancel', stop)
   window.addEventListener('blur', stop)
   // 拖到窗口外松手时 pointerup 收不到，用 ESC 兜底

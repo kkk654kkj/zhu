@@ -455,6 +455,8 @@ function createWindow() {
   })
 
   win.once('ready-to-show', () => {
+    // 首次加载 koffi 和绑定 Win32 函数较慢，提前完成以免阻塞第一次拖动。
+    if (process.platform === 'win32') setImmediate(__getNativeWin)
     // v3.3.22 / v3.3.29：LX_TEST_HIDDEN=1 时窗口不显示（后台冒烟/成品实测），绝不抢前台焦点。
     // maximize() 在 Windows 上会隐式把窗口 show 出来，必须放在守卫之后；
     // 再显式 hide() 兜底，防止其它路径提前置了 WS_VISIBLE。

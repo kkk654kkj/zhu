@@ -53,6 +53,10 @@ ok('主窗口关闭时一并收掉浮窗（否则只能从托盘退出）', /qui
 console.log('\n[3] 信息展示与实时更新')
 const html = read('src/renderer/voice-widget.html')
 const css = read('src/renderer/css/voice-widget.css')
+ok('迷你窗口小球避开底部进度条', /body\.mini #voiceDock \{[^}]*top: 42px !important;[^}]*bottom: auto !important;/.test(css))
+ok('完整窗口位置在首次恢复前初始化', widget.indexOf("var DOCK_KEY = 'lx.voiceDockPos'") >= 0 &&
+  widget.indexOf("var DOCK_KEY = 'lx.voiceDockPos'") < widget.indexOf('    dockRestore()'))
+ok('迷你窗口拖动不改写完整窗口位置', /if \(document\.body\.classList\.contains\('mini'\)\) return\s+var left = st\.left/.test(widget))
 const vp = read('src/main/voice-playback.js')
 ok('详情卡字段齐备', ['voiceTitle', 'voiceArtist', 'voiceAlbum', 'voiceCover', 'voicePlayState', 'voiceProgress', 'voiceTime', 'voiceDuration', 'voiceSource', 'voiceOutput', 'voiceError'].every((id) => html.includes('id="' + id + '"')))
 ok('空数据提示明确', widget.includes('暂未播放') && widget.includes('从曲库选择一首歌') && widget.includes('暂无封面'))

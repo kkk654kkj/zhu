@@ -6,7 +6,7 @@
  * 但 240Hz 屏上窗口每两帧才跳一次仍显得掉帧。真因是主进程 setBounds 每帧把窗口尺寸算抖
  * （±2px，360 次移动 226~254 次触发 resize 事件，渲染层反复重排）→ v2.8.106 改成原生
  * SetWindowPos(SWP_NOSIZE) 只改物理坐标，主进程单次 ~1.3ms、零渲染层 resize，于是渲染层
- * 恢复「每个 rAF 至多一发」：每帧合并最新位移、位置没变不重发、松手取消排队帧。
+ * 曾按帧合并。现检查正常移动立即发送、突发合并、松手补齐。
  *
  * 假 DOM + 假 rAF 调度器（虚拟时钟），把 dragwin.js 原样放进 vm 跑。
  * 用法：node test/dragwin-pace.mjs
@@ -105,14 +105,14 @@ for (const [hz, FRAME] of [[60, 1000 / 60], [120, 1000 / 120]]) {
   h.up()
 }
 
-/* 3) 同一帧内多次 pointermove：合并为 rAF 边界一发（发最新值） */
+/* 3) 同一帧内多次 pointermove：首个立即发送，剩余合并 */
 {
   const h = makeHarness()
   const FRAME = 1000 / 240
   h.down(0, 0)
   h.move(2, 1); h.move(5, 2); h.move(9, 4)
   h.frame(FRAME)
-  ok('一帧内多次移动：只发 1 次且是最新位移', h.calls.moves.length === 1 && h.calls.moves[0][0] === 9 && h.calls.moves[0][1] === 4, JSON.stringify(h.calls.moves))
+  ok('一帧内多次移动：首发和最新位移', h.calls.moves.length === 2 && h.calls.moves[0][0] === 2 && h.calls.moves[1][0] === 9 && h.calls.moves[1][1] === 4, JSON.stringify(h.calls.moves))
   h.up()
 }
 
@@ -140,12 +140,14 @@ for (const [hz, FRAME] of [[60, 1000 / 60], [120, 1000 / 120]]) {
   const h = makeHarness()
   const FRAME = 1000 / 240
   h.down(0, 0)
+  h.move(3, 1)
+  ok('渲染帧暂停时立即移动', h.calls.moves.length === 1)
   h.move(6, 3)
   const pend = h.pending()
   h.up()
   h.frame(1 * FRAME); h.frame(2 * FRAME)
   ok('排队帧未执行前松手：取消 rAF，松手后零下发',
-    pend === 1 && h.calls.moves.length === 0 && h.calls.end === 1 && h.pending() === 0,
+    pend === 1 && h.calls.moves.length === 2 && h.calls.moves[1][0] === 6 && h.calls.end === 1 && h.pending() === 0,
     JSON.stringify({ pend, moves: h.calls.moves.length, pending: h.pending() }))
 }
 

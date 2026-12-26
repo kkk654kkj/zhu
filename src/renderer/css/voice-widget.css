@@ -26,6 +26,19 @@
   gap: 8px;
   font: 12px/1.5 system-ui, "Microsoft YaHei", sans-serif;
 }
+/* 迷你窗口使用独立位置，覆盖完整窗口保存的行内坐标，给下方进度条和控制键留出空间。 */
+body.mini #voiceDock {
+  left: 10px !important;
+  top: 42px !important;
+  bottom: auto !important;
+}
+body.mini #voiceOrb { width: 36px; height: 36px; }
+body.mini #voicePanel {
+  position: absolute;
+  top: 44px;
+  max-height: calc(100vh - 186px);
+  overflow-y: auto;
+}
 .voice-orb {
   position: relative;
   width: 56px;
